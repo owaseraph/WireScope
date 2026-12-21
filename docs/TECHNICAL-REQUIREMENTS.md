@@ -59,6 +59,8 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Decode Ethernet and IEEE 802.11 raw/Radiotap classic PCAP types 1, 105 and 127; route Linux hardware types 1, 801 and 803 explicitly and retain unsupported link types with an explicit decode error.
 - Support little-endian and big-endian PCAP and microsecond/nanosecond timestamps.
 - On Linux, capture from a selected interface through `AF_PACKET` raw sockets and preserve the per-packet Linux hardware type and host-order protocol reported by `sockaddr_ll`.
+- Start live capture through one shared socket setup operation that returns a structured diagnostic category, errno where available, interface name, explanation and remediation; classify permission, unsupported AF_PACKET, invalid/unavailable/down interface, unsupported hardware type, socket create/bind/configuration, receive and unexpected termination cases.
+- Base permission diagnosis on kernel socket-operation results, never on effective UID alone. Both CLI and GUI use the shared diagnostic formatter; permission-denied diagnostics identify `CAP_NET_RAW` and show an executable-specific `setcap` command. No frontend elevates itself or modifies capabilities.
 - Report captured and wire lengths separately when an AF_PACKET receive buffer truncates a frame; close the socket on all exits and fail if the receive timeout cannot be configured.
 - Parse version 0 Radiotap headers independently, including extended present bitmaps, field alignment and bounds checks for standard fields with known layouts.
 - Parse IEEE 802.11 frame control and supported management, control and data headers independently; derive defined address roles and parse SSID information elements from supported management subtypes.
@@ -122,7 +124,7 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-Live capture needs suitable privileges, normally `CAP_NET_RAW` or root. Never change capabilities or network interface configuration automatically.
+Live capture requires `CAP_NET_RAW` in the active user/network namespace and may also be restricted by containers or security policy. WireScope detects failure from the actual AF_PACKET operations and explains a targeted `setcap cap_net_raw+ep <executable>` remediation. Rebuilding/replacing that executable can remove file capabilities. Offline PCAP analysis does not require raw-socket privileges. WireScope never changes capabilities, launches itself as root, or changes interface mode/channel automatically.
 
 ## 5. Non-functional requirements
 
@@ -154,6 +156,7 @@ Live capture needs suitable privileges, normally `CAP_NET_RAW` or root. Never ch
 - Classic PCAP network fields are preserved, with low 16 bits used as LinkType and high bits retained as metadata; Ethernet and LinkTypes 105 (raw 802.11) and 127 (Radiotap) are decoded; PCAPNG is unsupported.
 - `CapturedPacket` carries a PCAP link type or Linux hardware type as distinct alternatives, plus Linux `sll_protocol` separately. These identifiers are not interchangeable. Unsupported hardware types are retained but not decoded.
 - Live capture is Linux-specific through `AF_PACKET`.
+- Raw socket permission can still be denied in containers or restricted namespaces after a file capability is configured; the kernel's operation result is authoritative.
 - Live capture uses a fixed 256 KiB receive buffer; larger packets are retained with their truncated captured bytes and original wire length.
 - The built-in no-libpcap filter parser does not implement arbitrary BPF, parentheses or OR expressions.
 - IP fragment reassembly is not implemented; fragmented transport datagrams are skipped by application analysis.
@@ -178,6 +181,6 @@ Planned requirements for a future wireless milestone (not currently implemented)
 5. ~~Route raw wireless PCAP frames to the 802.11 decoder, and Radiotap PCAP frames through Radiotap first.~~ Implemented for classic PCAP LinkTypes 105 and 127 and Linux hardware types 801 and 803.
 6. Add monitor capture only for an already configured monitor interface. Do not automatically change interface mode or channel.
 7. ~~Add synthetic 802.11 parser tests and sample fixtures that do not require Wi-Fi hardware, root privileges or access points.~~ Implemented with handcrafted tests and a synthetic Radiotap PCAP fixture.
-8. ~~Surface wireless fields in the GUI packet details without breaking Ethernet packet views.~~ Implemented for offline wireless PCAPs. Add wireless statistics and live-capture workflows in a later milestone.
+8. ~~Surface wireless fields in the GUI packet details without breaking Ethernet packet views.~~ Implemented for offline wireless PCAPs and routed live packets. Add wireless statistics and physical monitor-interface validation in a later milestone.
 
 Detailed delivery phases are in `IMPLEMENTATION.md`.

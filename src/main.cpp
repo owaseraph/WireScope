@@ -10,6 +10,7 @@
 #include <charconv>
 #include <csignal>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -20,6 +21,7 @@
 #include <string_view>
 #include <variant>
 #include <vector>
+#include <system_error>
 #ifdef WIRESCOPE_HAS_LIBPCAP
 #include <pcap/pcap.h>
 #endif
@@ -27,6 +29,14 @@
 namespace {
 volatile std::sig_atomic_t stop_requested=0;
 void on_signal(int){stop_requested=1;}
+std::string running_executable_path(const char* argument_zero) {
+#ifdef __linux__
+    std::error_code error;
+    const auto path = std::filesystem::read_symlink("/proc/self/exe", error);
+    if (!error && !path.empty()) return path.string();
+#endif
+    return argument_zero == nullptr ? std::string{"wirescope"} : std::string{argument_zero};
+}
 struct Options {
     std::string input,interface_name,filter,json_path,csv_path,timeout_label{"300s"};
     std::uint64_t timeout_us{300000000};
@@ -281,5 +291,52 @@ int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv
 #endif
  std::cout<<"Filter: "<<o.filter<<"\n";
 }
- bool ok=false;if(!o.input.empty()){std::cout<<"Offline capture: "<<o.input<<"\n";ok=wirescope::read_pcap_file(o.input,[&](const auto&p){return process(c,p);},err);}else{std::cout<<"Live capture: interface="<<o.interface_name<<" promiscuous="<<(o.promiscuous?"yes":"no")<<"\nPress Ctrl+C to stop.\n";auto previous=std::signal(SIGINT,on_signal);ok=wirescope::capture_live(o.interface_name,o.promiscuous,[&](const auto&p){return process(c,p);},[] { return stop_requested != 0; },err);std::signal(SIGINT,previous);}
- if(!ok){std::cerr<<"Capture error: "<<err<<'\n';return 1;}if(!c.packets.empty())(void)c.tracker.expire_idle(c.packets.back().timestamp,c.timeout_us);auto analysis=analyze_streams(c);print_report(c,analysis);try{if(!o.json_path.empty()){export_json(o.json_path,c,analysis);std::cout<<"JSON report: "<<o.json_path<<'\n';}if(!o.csv_path.empty()){export_csv(o.csv_path,c);std::cout<<"CSV report: "<<o.csv_path<<'\n';}}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}return 0;}
+  bool ok = false;
+  bool live_mode = o.input.empty();
+  wirescope::CaptureDiagnostic live_diagnostic;
+  if (!live_mode) {
+   std::cout << "Offline capture: " << o.input << '\n';
+   ok = wirescope::read_pcap_file(o.input, [&](const auto& packet) { return process(c, packet); }, err);
+  } else {
+   std::cout << "Live capture: interface=" << o.interface_name
+             << " promiscuous=" << (o.promiscuous ? "yes" : "no")
+             << "\nPress Ctrl+C to stop.\n";
+   auto previous = std::signal(SIGINT, on_signal);
+   ok = wirescope::capture_live(o.interface_name, o.promiscuous,
+       [&](const auto& packet) { return process(c, packet); },
+       [] { return stop_requested != 0; }, live_diagnostic);
+   std::signal(SIGINT, previous);
+  }
+  if (!ok) {
+   if (live_mode) {
+    std::cerr << "Capture error: "
+              << wirescope::format_capture_diagnostic(
+                     live_diagnostic, running_executable_path(argv[0])) << '\n';
+    return wirescope::capture_diagnostic_exit_code(live_diagnostic);
+   }
+   std::cerr << "Capture error: " << err << '\n';
+   return 1;
+  }
+  if (live_mode && live_diagnostic.category != wirescope::CaptureErrorCategory::None) {
+   std::cerr << "Capture warning: " << wirescope::format_capture_diagnostic(live_diagnostic) << '\n';
+  }
+  if (!c.packets.empty()) {
+   (void)c.tracker.expire_idle(c.packets.back().timestamp, c.timeout_us);
+  }
+  auto analysis = analyze_streams(c);
+  print_report(c, analysis);
+  try {
+   if (!o.json_path.empty()) {
+    export_json(o.json_path, c, analysis);
+    std::cout << "JSON report: " << o.json_path << '\n';
+   }
+   if (!o.csv_path.empty()) {
+    export_csv(o.csv_path, c);
+    std::cout << "CSV report: " << o.csv_path << '\n';
+   }
+  } catch (const std::exception& exception) {
+   std::cerr << exception.what() << '\n';
+   return 1;
+  }
+  return 0;
+ }

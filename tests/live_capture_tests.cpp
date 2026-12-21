@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -14,6 +15,7 @@
 #include <net/if.h>
 #include <net/if_arp.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <tuple>
 #include <utility>
@@ -39,10 +41,17 @@ ReceiveStep received(ssize_t result) {
 
 struct State {
     unsigned interface_index{7U};
+    int interface_lookup_error{};
+    short interface_flags{IFF_UP};
+    int interface_flags_error{};
     int socket_result{42};
+    int socket_error{};
     bool timeout_fails{};
+    int timeout_error{EINVAL};
     bool bind_fails{};
+    int bind_error{EINVAL};
     bool membership_fails{};
+    int membership_error{EPERM};
     unsigned socket_calls{};
     unsigned bind_calls{};
     unsigned timeout_calls{};
@@ -65,7 +74,7 @@ void test_frame_bytes_lengths_and_network_order() {
     constexpr ssize_t wire_length = 262147;
     state.receives.push_back(received(wire_length));
     unsigned handled = 0U;
-    std::string error;
+    wirescope::CaptureDiagnostic diagnostic;
     const bool ok = wirescope::capture_live("fake0", false, [&](const auto& packet) {
         ++handled;
         assert(packet.wire_length == static_cast<std::uint32_t>(wire_length));
@@ -75,8 +84,8 @@ void test_frame_bytes_lengths_and_network_order() {
         assert(hardware != nullptr && hardware->value == ARPHRD_ETHER);
         assert(packet.link_type.linux_protocol.value == ETH_P_IP);
         return false;
-    }, [] { return false; }, error);
-    assert(ok && error.empty() && handled == 1U);
+    }, [] { return false; }, diagnostic);
+    assert(ok && diagnostic.category == wirescope::CaptureErrorCategory::None && handled == 1U);
     assert(state.timeout_calls == 1U);
     assert(state.timeout_value_valid);
     assert(state.receive_flags == MSG_TRUNC);
@@ -89,15 +98,18 @@ void test_unsupported_hardware_is_retained() {
     step.hardware_type = 778U;
     step.protocol = htons(ETH_P_IPV6);
     state.receives.push_back(step);
-    std::string error;
+    wirescope::CaptureDiagnostic diagnostic;
     const bool ok = wirescope::capture_live("fake0", false, [](const auto& packet) {
         const auto* hardware = std::get_if<wirescope::LinuxHardwareType>(&packet.link_type.framing);
         assert(hardware != nullptr && hardware->value == 778U);
         assert(packet.link_type.linux_protocol.value == ETH_P_IPV6);
         assert(packet.bytes.size() == 4U);
         return false;
-    }, [] { return false; }, error);
-    assert(ok && error.empty());
+    }, [] { return false; }, diagnostic);
+    assert(ok && diagnostic.category == wirescope::CaptureErrorCategory::UnsupportedLinkLayer);
+    assert(!diagnostic.fatal && diagnostic.interface_name == "fake0");
+    assert(diagnostic.message.find("hardware type 778") != std::string::npos);
+    assert(wirescope::capture_diagnostic_exit_code(diagnostic) == 0);
     assert_closed_once();
 }
 
@@ -120,7 +132,7 @@ void test_wireless_hardware_types_reach_shared_decoder() {
         state.receives.push_back(std::move(step));
 
         bool decoded = false;
-        std::string error;
+        wirescope::CaptureDiagnostic diagnostic;
         const bool ok = wirescope::capture_live("monitor0", false,
             [&](const wirescope::CapturedPacket& packet) {
                 const auto* linux_hardware = std::get_if<wirescope::LinuxHardwareType>(
@@ -135,27 +147,27 @@ void test_wireless_hardware_types_reach_shared_decoder() {
                        wirescope::Ieee80211ParseStatus::Ok);
                 decoded = true;
                 return false;
-            }, [] { return false; }, error);
-        assert(ok && error.empty() && decoded);
+            }, [] { return false; }, diagnostic);
+        assert(ok && diagnostic.category == wirescope::CaptureErrorCategory::None && decoded);
         assert_closed_once();
     }
 }
 
 void test_stop_and_handler_false_close_socket() {
     reset();
-    std::string error;
+    wirescope::CaptureDiagnostic diagnostic;
     bool ok = wirescope::capture_live("fake0", false, [](const auto&) {
         assert(false && "stopped capture must not dispatch packets");
         return true;
-    }, [] { return true; }, error);
-    assert(ok && error.empty());
+    }, [] { return true; }, diagnostic);
+    assert(ok && diagnostic.category == wirescope::CaptureErrorCategory::None);
     assert_closed_once();
 
     reset();
     state.receives.push_back(received(1));
     ok = wirescope::capture_live("fake0", true, [](const auto&) { return false; },
-                                 [] { return false; }, error);
-    assert(ok && error.empty());
+                                 [] { return false; }, diagnostic);
+    assert(ok && diagnostic.category == wirescope::CaptureErrorCategory::None);
     assert(state.membership_add_calls == 1U && state.membership_drop_calls == 1U);
     assert_closed_once();
 }
@@ -171,10 +183,11 @@ void test_receive_retry_and_error() {
     auto failed = received(-1);
     failed.error = EIO;
     state.receives.push_back(failed);
-    std::string error;
+    wirescope::CaptureDiagnostic diagnostic;
     const bool ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                             [] { return false; }, error);
-    assert(!ok && error == "raw packet receive failed");
+                                             [] { return false; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::ReceiveFailed);
+    assert(diagnostic.system_error == EIO && diagnostic.interface_name == "fake0");
     assert(state.next_receive == 3U);
     assert_closed_once();
 }
@@ -187,57 +200,104 @@ void test_invalid_sockaddr_metadata() {
         else if (invalid == 1) step.address_length = static_cast<socklen_t>(sizeof(sockaddr_ll) + 1U);
         else step.family = AF_INET;
         state.receives.push_back(step);
-        std::string error;
+        wirescope::CaptureDiagnostic diagnostic;
         const bool ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                                 [] { return false; }, error);
-        assert(!ok && error == "raw packet receive returned invalid Linux link metadata");
+                                                 [] { return false; }, diagnostic);
+        assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::ReceiveFailed);
+        assert(diagnostic.message.find("invalid Linux link metadata") != std::string::npos);
         assert_closed_once();
     }
 }
 
 void test_setup_errors_close_socket() {
-    std::string error;
+    wirescope::CaptureDiagnostic diagnostic;
     reset();
     state.timeout_fails = true;
     bool ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                      [] { return true; }, error);
-    assert(!ok && error == "could not set raw socket receive timeout");
+                                      [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::SocketConfigurationFailed);
+    assert(diagnostic.system_error == EINVAL);
     assert(state.bind_calls == 0U);
     assert_closed_once();
 
     reset();
     state.bind_fails = true;
     ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                 [] { return true; }, error);
-    assert(!ok && error == "could not bind raw socket to interface");
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::SocketBindingFailed);
+    assert(diagnostic.system_error == EINVAL);
+    assert_closed_once();
+
+    reset();
+    state.bind_fails = true;
+    state.bind_error = EACCES;
+    ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InterfacePermissionDenied);
+    assert(diagnostic.system_error == EACCES);
     assert_closed_once();
 
     reset();
     state.membership_fails = true;
     ok = wirescope::capture_live("fake0", true, [](const auto&) { return true; },
-                                 [] { return true; }, error);
-    assert(!ok && error == "could not enable promiscuous mode");
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InterfacePermissionDenied);
+    assert(diagnostic.system_error == EPERM);
     assert_closed_once();
 
     reset();
     state.socket_result = -1;
+    state.socket_error = EACCES;
     ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                 [] { return true; }, error);
-    assert(!ok && error.find("could not open raw packet socket") == 0U);
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::RawSocketPermissionDenied);
+    assert(diagnostic.system_error == EACCES && diagnostic.fatal);
+    const auto formatted = wirescope::format_capture_diagnostic(diagnostic, "/tmp/Wire Scope");
+    assert(formatted.find("CAP_NET_RAW") != std::string::npos);
+    assert(formatted.find("sudo setcap cap_net_raw+ep '/tmp/Wire Scope'") != std::string::npos);
+    assert(wirescope::capture_diagnostic_exit_code(diagnostic) != 0);
     assert(state.close_calls == 0U);
 
     reset();
-    state.interface_index = 0U;
+    state.socket_result = -1;
+    state.socket_error = EPERM;
     ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                 [] { return true; }, error);
-    assert(!ok && error.find("unknown network interface") == 0U);
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::RawSocketPermissionDenied);
+    assert(diagnostic.system_error == EPERM);
+
+    reset();
+    state.socket_result = -1;
+    state.socket_error = EAFNOSUPPORT;
+    ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::PacketSocketUnsupported);
+    assert(diagnostic.system_error == EAFNOSUPPORT);
+
+    for (const int unsupported_error : {EPROTONOSUPPORT, ESOCKTNOSUPPORT}) {
+        reset();
+        state.socket_result = -1;
+        state.socket_error = unsupported_error;
+        ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                     [] { return true; }, diagnostic);
+        assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::PacketSocketUnsupported);
+        assert(diagnostic.system_error == unsupported_error);
+    }
+
+    reset();
+    state.interface_index = 0U;
+    state.interface_lookup_error = ENXIO;
+    ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InvalidInterface);
+    assert(diagnostic.system_error == ENXIO && diagnostic.interface_name == "fake0");
     assert(state.socket_calls == 0U && state.close_calls == 0U);
 
     reset();
     state.interface_index = std::numeric_limits<unsigned>::max();
     ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                 [] { return true; }, error);
-    assert(!ok && error == "network interface index is out of range");
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InvalidInterface);
     assert(state.socket_calls == 0U && state.close_calls == 0U);
 }
 
@@ -247,10 +307,58 @@ void test_wire_length_conversion_guard() {
     reset();
     state.receives.push_back(received(static_cast<ssize_t>(
         static_cast<std::uintmax_t>(std::numeric_limits<std::uint32_t>::max()) + 1U)));
-    std::string error;
+    wirescope::CaptureDiagnostic diagnostic;
     const bool ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                             [] { return false; }, error);
-    assert(!ok && error == "raw packet wire length exceeds the supported range");
+                                             [] { return false; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::ReceiveFailed);
+    assert(diagnostic.message.find("wire length exceeds") != std::string::npos);
+    assert_closed_once();
+}
+
+void test_interface_state_diagnostics() {
+    wirescope::CaptureDiagnostic diagnostic;
+    reset();
+    state.interface_flags = 0;
+    bool ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                      [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InterfaceDown);
+    assert(diagnostic.interface_name == "fake0" && state.bind_calls == 0U);
+    assert_closed_once();
+
+    reset();
+    state.interface_flags_error = ENODEV;
+    ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InterfaceUnavailable);
+    assert(diagnostic.system_error == ENODEV);
+    assert_closed_once();
+
+    reset();
+    state.interface_flags_error = EACCES;
+    ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InterfacePermissionDenied);
+    assert(diagnostic.system_error == EACCES);
+    assert_closed_once();
+
+    reset();
+    state.bind_fails = true;
+    state.bind_error = ENETDOWN;
+    ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InterfaceDown);
+    assert(diagnostic.system_error == ENETDOWN);
+    assert_closed_once();
+}
+
+void test_socket_termination_diagnostic() {
+    reset();
+    state.receives.push_back(received(0));
+    wirescope::CaptureDiagnostic diagnostic;
+    const bool ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                             [] { return false; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::SocketTerminated);
+    assert(diagnostic.system_error == std::nullopt);
     assert_closed_once();
 }
 
@@ -259,9 +367,9 @@ void test_exceptions_close_socket() {
     state.receives.push_back(received(1));
     bool caught = false;
     try {
-        std::string error;
+        wirescope::CaptureDiagnostic diagnostic;
         (void)wirescope::capture_live("fake0", false, [](const auto&) -> bool { throw 17; },
-                                      [] { return false; }, error);
+                                      [] { return false; }, diagnostic);
     } catch (int value) { caught = value == 17; }
     assert(caught);
     assert_closed_once();
@@ -269,22 +377,40 @@ void test_exceptions_close_socket() {
     reset();
     caught = false;
     try {
-        std::string error;
+        wirescope::CaptureDiagnostic diagnostic;
         (void)wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                      []() -> bool { throw 23; }, error);
+                                      []() -> bool { throw 23; }, diagnostic);
     } catch (int value) { caught = value == 23; }
     assert(caught);
     assert_closed_once();
 }
 } // namespace
 
-extern "C" int __wrap_socket(int, int, int) {
+extern "C" int __wrap_socket(int domain, int type, int protocol) {
     ++state.socket_calls;
+    assert(domain == AF_PACKET && type == SOCK_RAW && protocol == htons(ETH_P_ALL));
+    if (state.socket_result < 0) errno = state.socket_error;
     return state.socket_result;
 }
 extern "C" int __wrap_bind(int, const sockaddr*, socklen_t) {
     ++state.bind_calls;
+    if (state.bind_fails) errno = state.bind_error;
     return state.bind_fails ? -1 : 0;
+}
+extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
+    assert(request == SIOCGIFFLAGS);
+    va_list arguments;
+    va_start(arguments, request);
+    auto* interface_request = va_arg(arguments, ifreq*);
+    va_end(arguments);
+    assert(interface_request != nullptr);
+    assert(interface_request->ifr_name[0] != '\0');
+    if (state.interface_flags_error != 0) {
+        errno = state.interface_flags_error;
+        return -1;
+    }
+    interface_request->ifr_flags = state.interface_flags;
+    return 0;
 }
 extern "C" int __wrap_setsockopt(int, int level, int option, const void* value,
                                   socklen_t value_length) {
@@ -294,10 +420,12 @@ extern "C" int __wrap_setsockopt(int, int level, int option, const void* value,
             const auto* timeout = static_cast<const timeval*>(value);
             state.timeout_value_valid = timeout->tv_sec == 0 && timeout->tv_usec == 250000;
         }
+        if (state.timeout_fails) errno = state.timeout_error;
         return state.timeout_fails ? -1 : 0;
     }
     if (level == SOL_PACKET && option == PACKET_ADD_MEMBERSHIP) {
         ++state.membership_add_calls;
+        if (state.membership_fails) errno = state.membership_error;
         return state.membership_fails ? -1 : 0;
     }
     if (level == SOL_PACKET && option == PACKET_DROP_MEMBERSHIP) ++state.membership_drop_calls;
@@ -331,7 +459,10 @@ extern "C" int __wrap_close(int) {
     ++state.close_calls;
     return 0;
 }
-extern "C" unsigned int __wrap_if_nametoindex(const char*) { return state.interface_index; }
+extern "C" unsigned int __wrap_if_nametoindex(const char*) {
+    if (state.interface_index == 0U) errno = state.interface_lookup_error;
+    return state.interface_index;
+}
 
 int main() {
     test_frame_bytes_lengths_and_network_order();
@@ -341,6 +472,8 @@ int main() {
     test_receive_retry_and_error();
     test_invalid_sockaddr_metadata();
     test_setup_errors_close_socket();
+    test_interface_state_diagnostics();
+    test_socket_termination_diagnostic();
     test_wire_length_conversion_guard();
     test_exceptions_close_socket();
     std::cout << "Live capture boundary tests passed.\n";

@@ -153,6 +153,7 @@ if(WIRESCOPE_BUILD_TESTS)
       -Wl,--wrap=recvfrom
       -Wl,--wrap=close
       -Wl,--wrap=if_nametoindex
+      -Wl,--wrap=ioctl
     )
     wirescope_target(live_capture_tests)
     target_compile_options(live_capture_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)

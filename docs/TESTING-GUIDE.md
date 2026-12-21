@@ -51,7 +51,7 @@ CMake registers nine portable CTest executables and adds `live_capture_tests` on
 | `pcap_io_tests` | Classic PCAP link-type preservation |
 | `radiotap_tests` | Radiotap version, present bitmaps, field alignment, bounds and unsupported layouts |
 | `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements and malformed inputs |
-| `live_capture_tests` | AF_PACKET metadata, Linux wireless hardware-type routing, truncation, stop/error handling and cleanup using syscall doubles |
+| `live_capture_tests` | AF_PACKET metadata, structured permission/interface/socket diagnostics, Linux wireless hardware routing, truncation, stop/error handling and cleanup using syscall doubles |
 
 Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is currently no automated GUI test target. GUI verification is covered by the manual checklist below.
 
@@ -131,7 +131,9 @@ The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, 
 
 Wireless records do not satisfy the existing IP, transport-port or IP-host display filters. The CLI skips wireless records when a libpcap Ethernet BPF expression is active and prints a warning.
 
-On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks link metadata, distinct captured/wire lengths, receive errors, stop behavior and descriptor cleanup.
+On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks successful initialization, `EACCES` and `EPERM` socket creation, `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`ESOCKTNOSUPPORT` unsupported AF_PACKET results, invalid and down interfaces, bind/configuration/receive failures, unexpected socket termination, unsupported hardware diagnostics, link metadata, distinct captured/wire lengths, stop behavior and descriptor cleanup. It also checks the shared CLI/GUI diagnostic formatter includes the executable-specific `setcap` command and returns a nonzero failure status. Frontend event wiring and CLI `/proc/self/exe` resolution remain covered by the build and manual checks rather than a dedicated GUI/CLI test target.
+
+Live-capture startup diagnostics are driven by actual kernel operation results. There is no UID/root heuristic and no extra raw-socket probe. Manual checks should confirm that offline PCAP open remains available when live capture is denied, and that WireScope only displays capability guidance without invoking `sudo` or modifying executable capabilities.
 
 ## 7. Implemented wireless parser tests
 

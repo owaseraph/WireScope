@@ -40,7 +40,7 @@ private:
     void handlePacket(const QByteArray& bytes, quint64 timestampUs, quint32 wireLength,
                       quint32 linkTypeValue, quint8 linkTypeNamespace,
                       quint16 linuxPacketProtocol);
-    void handleCaptureFinished(const QString& errorMessage);
+    void handleCaptureFinished(const QString& errorMessage, bool fatal);
     void handleWorkerStopped();
     void showPacket(int row);
     void openTcpStreamForConnection(int row);
