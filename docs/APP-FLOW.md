@@ -59,7 +59,7 @@ Protocol tree   Hex/ASCII    Application metadata
 
 ### Capture controls
 
-- Open classic Ethernet PCAP through a file dialog.
+- Open classic PCAP through a file dialog. Ethernet frames are decoded using the base LinkType, while raw link metadata remains preserved; unsupported link types remain visible with an explicit decode message.
 - Select a listed Linux network interface.
 - Toggle promiscuous capture where supported.
 - Start and stop live capture.
@@ -157,18 +157,19 @@ The UI must handle these states explicitly:
 
 - No capture loaded: show a useful empty state and available actions.
 - Empty capture: show zero packets without errors.
-- Unsupported PCAP datalink or format: explain what is unsupported.
+- Unsupported PCAP datalink: retain packets and explain the numeric link type that is not decoded. Unsupported PCAP format: explain what is unsupported.
 - Interface disappeared or is unavailable: show the capture error and allow refresh/retry.
 - Permission denied: explain that live packet capture requires the appropriate Linux capability/privilege; do not automatically relaunch with elevated privileges.
 - Invalid display filter: show the parser error without clearing the packet list.
 - Malformed packet or protocol message: preserve the packet and show a decode/parse warning.
 - Capture stopped: preserve the captured data and statistics.
+- Live receive truncation: preserve the captured prefix and report captured length separately from wire length.
 
 ## 8. Planned wireless flow
 
-**Not implemented yet.** When Wi-Fi monitor support is added:
+**Partially implemented.** A standalone bounded parser handles version 0 Radiotap headers and known standard field layouts. It does not yet decode IEEE 802.11 frames or change the packet-analysis workflow. When Wi-Fi support is added:
 
-The planned sequence is to add explicit datalink metadata to packet boundaries; route Ethernet and wireless frames to separate decoders; implement and independently test Radiotap parsing; add focused 802.11 frame-control, address-role, and management information-element parsing (including SSID); integrate the behavior through shared core APIs; then add GUI presentation and improve processing performance. Use deterministic synthetic tests before fixture and build verification. Update documentation only for behavior implemented and verified.
+The remaining sequence is to add focused 802.11 frame-control, address-role, and management information-element parsing (including SSID); route Ethernet and wireless frames to separate decoders through shared core APIs; then add GUI presentation and improve processing performance. Radiotap parsing has an independent deterministic test target. Use synthetic tests for all new 802.11 behavior before fixture and build verification.
 
 ```text
 Choose an existing monitor-mode interface

@@ -47,8 +47,9 @@ class AnalysisEngine {
 public:
     explicit AnalysisEngine(std::uint64_t tcp_idle_timeout_us = 300'000'000U);
 
-    // Consumes one captured Ethernet frame and updates all analysis state.
-    // Returns false only when the frame could not be retained due to an
+    // Consumes one captured packet and updates supported analysis state.
+    // Unsupported link types are retained with an explicit decoder error.
+    // Returns false only when the packet could not be retained due to an
     // allocation failure; malformed network packets are retained with their
     // decoder error instead of failing ingestion.
     [[nodiscard]] bool ingest(CapturedPacket packet);

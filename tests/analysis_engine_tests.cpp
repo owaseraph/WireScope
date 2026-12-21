@@ -84,6 +84,96 @@ void test_display_filter() {
     assert(!error.empty());
 }
 
+void test_link_type_routing() {
+    wirescope::AnalysisEngine ethernet_engine;
+    wirescope::CapturedPacket ethernet;
+    constexpr std::uint32_t ethernet_with_fcs_metadata = 0x24000001U;
+    ethernet.link_type = wirescope::pcap_link_type(ethernet_with_fcs_metadata);
+    ethernet.bytes.resize(14U);
+    ethernet.wire_length = 14U;
+    assert(ethernet_engine.ingest(ethernet));
+    assert(ethernet_engine.packets().front().captured.link_type == ethernet.link_type);
+    assert(!ethernet_engine.packets().front().decoded.source_mac.empty());
+    const auto* routed_pcap_type = std::get_if<wirescope::PcapLinkType>(
+        &ethernet_engine.packets().front().captured.link_type.framing);
+    assert(routed_pcap_type != nullptr);
+    assert(routed_pcap_type->value == ethernet_with_fcs_metadata);
+    assert(wirescope::base_pcap_link_type(*routed_pcap_type) == 1U);
+
+    wirescope::AnalysisEngine unsupported_engine;
+    wirescope::CapturedPacket unsupported;
+    unsupported.link_type = wirescope::pcap_link_type(0x8000007fU);
+    unsupported.bytes = {0xffU, 0xffU, 0xffU, 0xffU};
+    unsupported.wire_length = 4U;
+    assert(unsupported_engine.ingest(unsupported));
+    const auto& record = unsupported_engine.packets().front();
+    const auto* pcap_type = std::get_if<wirescope::PcapLinkType>(&record.captured.link_type.framing);
+    assert(pcap_type != nullptr && pcap_type->value == 0x8000007fU);
+    assert(record.decoded.parse_error == "unsupported PCAP link type 2147483775");
+    assert(record.decoded.source_mac.empty());
+    assert(!record.decoded.ipv4 && !record.decoded.ipv6);
+
+    wirescope::AnalysisEngine truncated_engine;
+    wirescope::CapturedPacket truncated;
+    truncated.link_type = wirescope::pcap_link_type(1U);
+    truncated.bytes.resize(14U);
+    truncated.wire_length = 100U;
+    assert(truncated_engine.ingest(truncated));
+    const auto& truncated_record = truncated_engine.packets().front();
+    assert(truncated_record.captured.bytes.size() == 14U);
+    assert(truncated_record.captured.wire_length == 100U);
+    assert(truncated_record.decoded.captured_length == 14U);
+    assert(truncated_record.decoded.wire_length == 100U);
+
+    wirescope::AnalysisEngine radiotap_engine;
+    wirescope::CapturedPacket radiotap;
+    radiotap.link_type = wirescope::pcap_link_type(127U);
+    radiotap.bytes = {0U, 0U, 8U, 0U, 0U, 0U, 0U, 0U};
+    radiotap.wire_length = static_cast<std::uint32_t>(radiotap.bytes.size());
+    assert(radiotap_engine.ingest(radiotap));
+    const auto& radiotap_record = radiotap_engine.packets().front();
+    assert(radiotap_record.captured.bytes == radiotap.bytes);
+    assert(radiotap_record.decoded.parse_error == "unsupported PCAP link type 127");
+    assert(radiotap_record.decoded.source_mac.empty());
+
+    wirescope::AnalysisEngine linux_engine;
+    wirescope::CapturedPacket linux_ethernet;
+    linux_ethernet.link_type = wirescope::linux_link_type(wirescope::linux_ethernet_hardware_type.value,
+                                                           0x0800U);
+    linux_ethernet.bytes.resize(14U);
+    linux_ethernet.wire_length = 14U;
+    assert(linux_engine.ingest(linux_ethernet));
+    assert(linux_engine.packets().front().captured.link_type.linux_protocol.value == 0x0800U);
+    assert(linux_engine.packets().front().decoded.source_mac != "");
+
+    wirescope::AnalysisEngine unknown_linux_engine;
+    wirescope::CapturedPacket unknown_linux;
+    unknown_linux.link_type = wirescope::linux_link_type(801U, 0x0800U);
+    unknown_linux.bytes.resize(14U);
+    unknown_linux.wire_length = 14U;
+    assert(unknown_linux_engine.ingest(unknown_linux));
+    assert(unknown_linux_engine.packets().front().decoded.parse_error ==
+           "unsupported Linux hardware type 801");
+
+    wirescope::AnalysisEngine linux_protocol_collision_engine;
+    wirescope::CapturedPacket linux_protocol_collision;
+    linux_protocol_collision.link_type = wirescope::linux_link_type(801U, 1U);
+    linux_protocol_collision.bytes.resize(14U);
+    linux_protocol_collision.wire_length = 14U;
+    assert(linux_protocol_collision_engine.ingest(linux_protocol_collision));
+    assert(linux_protocol_collision_engine.packets().front().decoded.parse_error ==
+           "unsupported Linux hardware type 801");
+    assert(linux_protocol_collision_engine.packets().front().decoded.source_mac.empty());
+
+    wirescope::AnalysisEngine linux_ethernet_collision_engine;
+    wirescope::CapturedPacket linux_ethernet_collision;
+    linux_ethernet_collision.link_type = wirescope::linux_link_type(1U, 0x0800U);
+    linux_ethernet_collision.bytes.resize(14U);
+    linux_ethernet_collision.wire_length = 14U;
+    assert(linux_ethernet_collision_engine.ingest(linux_ethernet_collision));
+    assert(!linux_ethernet_collision_engine.packets().front().decoded.source_mac.empty());
+}
+
 } // namespace
 
 int main() {
@@ -91,5 +181,6 @@ int main() {
     test_http_capture();
     test_tls_capture();
     test_display_filter();
+    test_link_type_routing();
     std::cout << "Analysis engine tests passed.\n";
 }

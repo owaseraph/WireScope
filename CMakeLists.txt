@@ -20,7 +20,7 @@ function(wirescope_target target)
 endfunction()
 
 # Core packet decoder
-add_library(wirescope_decoder src/decoder.cpp)
+add_library(wirescope_decoder src/decoder.cpp src/radiotap_parser.cpp)
 add_library(WireScope::Decoder ALIAS wirescope_decoder)
 target_include_directories(wirescope_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(wirescope_decoder PUBLIC cxx_std_20)
@@ -120,4 +120,32 @@ if(WIRESCOPE_BUILD_TESTS)
   wirescope_target(analysis_engine_tests)
   target_compile_options(analysis_engine_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
   add_test(NAME analysis_engine_tests COMMAND analysis_engine_tests)
+
+  add_executable(pcap_io_tests tests/pcap_io_tests.cpp)
+  target_link_libraries(pcap_io_tests PRIVATE WireScope::CaptureIO)
+  wirescope_target(pcap_io_tests)
+  target_compile_options(pcap_io_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+  add_test(NAME pcap_io_tests COMMAND pcap_io_tests)
+
+  add_executable(radiotap_tests tests/radiotap_tests.cpp)
+  target_link_libraries(radiotap_tests PRIVATE WireScope::Decoder)
+  wirescope_target(radiotap_tests)
+  target_compile_options(radiotap_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+  add_test(NAME radiotap_tests COMMAND radiotap_tests)
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(live_capture_tests tests/live_capture_tests.cpp)
+    target_link_libraries(live_capture_tests PRIVATE WireScope::CaptureIO)
+    target_link_options(live_capture_tests PRIVATE
+      -Wl,--wrap=socket
+      -Wl,--wrap=bind
+      -Wl,--wrap=setsockopt
+      -Wl,--wrap=recvfrom
+      -Wl,--wrap=close
+      -Wl,--wrap=if_nametoindex
+    )
+    wirescope_target(live_capture_tests)
+    target_compile_options(live_capture_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    add_test(NAME live_capture_tests COMMAND live_capture_tests)
+  endif()
 endif()

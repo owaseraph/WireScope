@@ -177,10 +177,11 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Current limitations (not implemented)
 
-- The built-in offline reader supports classic PCAP with Ethernet link type (`DLT_EN10MB`) only. PCAPNG and other datalinks are unsupported.
-- `CapturedPacket` does not carry explicit datalink metadata; current capture and analysis assume Ethernet frames.
-- Live capture is Linux-specific and uses `AF_PACKET` raw sockets.
-- Radiotap parsing, IEEE 802.11 decoding, and Wi-Fi monitor-mode capture are not implemented.
+- The offline reader preserves classic PCAP network fields; the low 16-bit LinkType selects decoding while upper metadata bits remain preserved. Ethernet is the only decoded PCAP type. Other types are retained and marked unsupported. PCAPNG remains unsupported.
+- `CapturedPacket` carries a distinct PCAP link type or Linux hardware type, plus Linux `sll_protocol` separately. Linux live capture obtains both from `sockaddr_ll`; the namespaces are not interchangeable.
+- Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
+- Live AF_PACKET receive uses a 256 KiB buffer and preserves wire length separately if a larger packet is truncated. Timeout setup failures are reported, and RAII closes the socket on every exit.
+- A bounded version 0 Radiotap header parser is available, but it does not interpret all metadata or decode IEEE 802.11 frames. Wireless packet routing and Wi-Fi monitor-mode capture are not implemented.
 - The built-in reader rejects capture records larger than 64 MiB.
 - The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. Live capture filtering is evaluated in user space.
 - TCP stream reconstruction cannot recover bytes sent before capture began. It retains directional streams independently and does not combine application requests and responses into a single transaction.
@@ -192,7 +193,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Planned features
 
-The next planned milestone is datalink-aware Wi-Fi analysis: explicit datalink metadata; separate Ethernet and wireless decoding routes; independently tested Radiotap parsing; focused 802.11 frame-control, address-role, and management information-element decoding (including SSID); shared-core integration; and GUI presentation. Initial monitor-mode capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
+The next planned milestone is IEEE 802.11 analysis: focused frame-control, address-role, and management information-element decoding (including SSID); then separate wireless packet routing, shared-core integration, and GUI presentation. Radiotap header parsing and its deterministic tests are implemented. Initial monitor-mode capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
 
 ## Project layout
 
