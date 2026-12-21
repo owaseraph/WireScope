@@ -167,9 +167,9 @@ The UI must handle these states explicitly:
 
 ## 8. Planned wireless flow
 
-**Partially implemented.** Offline classic PCAP LinkTypes 105 and 127 route through the shared raw 802.11 and Radiotap-aware decoders. Packet details show supported frame type/subtype, address roles, SSID, channel frequency and signal strength. Linux wireless live capture and wireless statistics remain planned.
+**Partially implemented.** Offline classic PCAP LinkTypes 105 and 127 route through the shared raw 802.11 and Radiotap-aware decoders. AF_PACKET packets reporting Linux hardware types 801 or 803 use the same shared route. Packet details show supported frame type/subtype, address roles, SSID, channel frequency and signal strength. Physical monitor-interface capture has not been verified, and wireless statistics remain planned.
 
-The remaining sequence is to route known Linux wireless hardware types from an already configured monitor interface, expand supported Radiotap metadata and add wireless statistics. Existing Ethernet and wireless decoders remain separate. Synthetic parser and PCAP tests require no radio hardware or privileges.
+The remaining sequence is to verify the existing route on an already configured monitor interface, expand supported Radiotap metadata and add wireless statistics. Existing Ethernet and wireless decoders remain separate. Synthetic parser and PCAP tests require no radio hardware or privileges.
 
 ```text
 Choose an existing monitor-mode interface

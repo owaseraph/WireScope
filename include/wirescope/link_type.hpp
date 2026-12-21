@@ -33,6 +33,9 @@ inline constexpr PcapLinkType ieee80211_pcap_link_type{105U};
 inline constexpr PcapLinkType radiotap_pcap_link_type{127U};
 // Linux UAPI ARPHRD_ETHER. It is a distinct namespace from PCAP LINKTYPE_ETHERNET.
 inline constexpr LinuxHardwareType linux_ethernet_hardware_type{1U};
+// Linux UAPI ARPHRD_IEEE80211 and ARPHRD_IEEE80211_RADIOTAP.
+inline constexpr LinuxHardwareType linux_ieee80211_hardware_type{801U};
+inline constexpr LinuxHardwareType linux_ieee80211_radiotap_hardware_type{803U};
 
 [[nodiscard]] constexpr std::uint16_t base_pcap_link_type(PcapLinkType link_type) noexcept {
     return static_cast<std::uint16_t>(link_type.value & 0xffffU);

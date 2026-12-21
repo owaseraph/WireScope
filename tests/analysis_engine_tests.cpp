@@ -161,21 +161,21 @@ void test_link_type_routing() {
 
     wirescope::AnalysisEngine unknown_linux_engine;
     wirescope::CapturedPacket unknown_linux;
-    unknown_linux.link_type = wirescope::linux_link_type(801U, 0x0800U);
+    unknown_linux.link_type = wirescope::linux_link_type(802U, 0x0800U);
     unknown_linux.bytes.resize(14U);
     unknown_linux.wire_length = 14U;
     assert(unknown_linux_engine.ingest(unknown_linux));
     assert(unknown_linux_engine.packets().front().decoded.parse_error ==
-           "unsupported Linux hardware type 801");
+           "unsupported Linux hardware type 802");
 
     wirescope::AnalysisEngine linux_protocol_collision_engine;
     wirescope::CapturedPacket linux_protocol_collision;
-    linux_protocol_collision.link_type = wirescope::linux_link_type(801U, 1U);
+    linux_protocol_collision.link_type = wirescope::linux_link_type(802U, 1U);
     linux_protocol_collision.bytes.resize(14U);
     linux_protocol_collision.wire_length = 14U;
     assert(linux_protocol_collision_engine.ingest(linux_protocol_collision));
     assert(linux_protocol_collision_engine.packets().front().decoded.parse_error ==
-           "unsupported Linux hardware type 801");
+           "unsupported Linux hardware type 802");
     assert(linux_protocol_collision_engine.packets().front().decoded.source_mac.empty());
 
     wirescope::AnalysisEngine linux_ethernet_collision_engine;
@@ -185,6 +185,38 @@ void test_link_type_routing() {
     linux_ethernet_collision.wire_length = 14U;
     assert(linux_ethernet_collision_engine.ingest(linux_ethernet_collision));
     assert(!linux_ethernet_collision_engine.packets().front().decoded.source_mac.empty());
+
+    const std::vector<std::uint8_t> ack_frame{
+        0xd4U, 0U, 0U, 0U, 0x02U, 0U, 0U, 0U, 0U, 1U};
+    wirescope::AnalysisEngine linux_raw_engine;
+    wirescope::CapturedPacket linux_raw;
+    linux_raw.link_type = wirescope::linux_link_type(
+        wirescope::linux_ieee80211_hardware_type.value, 0x0800U);
+    linux_raw.bytes = ack_frame;
+    linux_raw.wire_length = static_cast<std::uint32_t>(ack_frame.size());
+    assert(linux_raw_engine.ingest(linux_raw));
+    const auto& linux_raw_record = linux_raw_engine.packets().front();
+    assert(linux_raw_record.captured.link_type.linux_protocol.value == 0x0800U);
+    assert(linux_raw_record.decoded.wireless->encapsulation ==
+           wirescope::WirelessEncapsulation::RawIeee80211);
+    assert(linux_raw_record.decoded.wireless->ieee80211->status ==
+           wirescope::Ieee80211ParseStatus::Ok);
+
+    std::vector<std::uint8_t> radiotap_ack{0U, 0U, 8U, 0U, 0U, 0U, 0U, 0U};
+    radiotap_ack.insert(radiotap_ack.end(), ack_frame.begin(), ack_frame.end());
+    wirescope::AnalysisEngine linux_radiotap_engine;
+    wirescope::CapturedPacket linux_radiotap;
+    linux_radiotap.link_type = wirescope::linux_link_type(
+        wirescope::linux_ieee80211_radiotap_hardware_type.value, 0x0004U);
+    linux_radiotap.bytes = radiotap_ack;
+    linux_radiotap.wire_length = static_cast<std::uint32_t>(radiotap_ack.size());
+    assert(linux_radiotap_engine.ingest(linux_radiotap));
+    const auto& linux_radiotap_record = linux_radiotap_engine.packets().front();
+    assert(linux_radiotap_record.captured.link_type.linux_protocol.value == 0x0004U);
+    assert(linux_radiotap_record.decoded.wireless->encapsulation ==
+           wirescope::WirelessEncapsulation::Radiotap);
+    assert(linux_radiotap_record.decoded.wireless->ieee80211->status ==
+           wirescope::Ieee80211ParseStatus::Ok);
 }
 
 void test_wireless_radiotap_fixture_ingestion() {

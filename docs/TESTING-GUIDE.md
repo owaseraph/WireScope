@@ -51,7 +51,7 @@ CMake registers nine portable CTest executables and adds `live_capture_tests` on
 | `pcap_io_tests` | Classic PCAP link-type preservation |
 | `radiotap_tests` | Radiotap version, present bitmaps, field alignment, bounds and unsupported layouts |
 | `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements and malformed inputs |
-| `live_capture_tests` | AF_PACKET capture metadata, truncation, stop/error handling and cleanup using syscall doubles |
+| `live_capture_tests` | AF_PACKET metadata, Linux wireless hardware-type routing, truncation, stop/error handling and cleanup using syscall doubles |
 
 Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is currently no automated GUI test target. GUI verification is covered by the manual checklist below.
 
@@ -139,7 +139,7 @@ On Linux, `live_capture_tests` calls the actual `capture_live` implementation wh
 
 `ieee80211_tests` uses handcrafted bytes to check management/control/data classification, DS address roles, four-address and QoS header lengths, SSID extraction including empty SSIDs, and truncated or malformed input. `decoder_tests` combines the parsers through explicit PCAP LinkType 105 and 127 routes and checks Radiotap offsets, FCS removal, metadata extraction and Ethernet separation.
 
-Future Linux wireless routing tests must use syscall wrappers or other deterministic seams and must not require changing interface configuration. Offline parser and routing tests must not require a monitor-mode adapter, root, an access point or live radio traffic.
+Linux wireless route tests use syscall wrappers and do not require changing interface configuration. Physical monitor-interface capture still requires manual validation on a preconfigured interface; tests must not change interface mode or channel.
 
 Monitor-mode capture is planned to use an already configured monitor interface. Tests and application workflows must not automatically change interface mode or channel.
 

@@ -56,13 +56,14 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 ### Capture and packet decoding
 
 - Read classic PCAP files and preserve the raw global network field, including upper-bit metadata; use the low 16-bit LinkType value for decoder routing.
-- Decode Ethernet and IEEE 802.11 raw/Radiotap classic PCAP types 1, 105 and 127; decode Linux Ethernet live frames and retain unsupported link types with an explicit decode error.
+- Decode Ethernet and IEEE 802.11 raw/Radiotap classic PCAP types 1, 105 and 127; route Linux hardware types 1, 801 and 803 explicitly and retain unsupported link types with an explicit decode error.
 - Support little-endian and big-endian PCAP and microsecond/nanosecond timestamps.
 - On Linux, capture from a selected interface through `AF_PACKET` raw sockets and preserve the per-packet Linux hardware type and host-order protocol reported by `sockaddr_ll`.
 - Report captured and wire lengths separately when an AF_PACKET receive buffer truncates a frame; close the socket on all exits and fail if the receive timeout cannot be configured.
 - Parse version 0 Radiotap headers independently, including extended present bitmaps, field alignment and bounds checks for standard fields with known layouts.
 - Parse IEEE 802.11 frame control and supported management, control and data headers independently; derive defined address roles and parse SSID information elements from supported management subtypes.
 - Route PCAP LinkType 127 through Radiotap and then 802.11 parsing at the validated payload offset; route LinkType 105 directly to 802.11 parsing. Preserve both typed results in the shared packet summary.
+- Route AF_PACKET metadata with Linux hardware type 801 directly to raw 802.11 and type 803 through Radiotap, without using `sll_protocol` to guess framing.
 - Interpret Radiotap channel frequency and dBm signal fields when their known layouts are present; keep absent values unavailable.
 - Enumerate interfaces and optionally request promiscuous mode.
 - Decode Ethernet II, stacked 802.1Q/802.1ad VLAN tags, IPv4, IPv6, supported IPv6 extension headers, TCP and UDP.
@@ -150,7 +151,7 @@ Live capture needs suitable privileges, normally `CAP_NET_RAW` or root. Never ch
 
 ## 6. Known limitations / explicit non-goals for the current release
 
-- Classic PCAP network fields are preserved, with low 16 bits used as LinkType and high bits retained as metadata; Ethernet is the only decoded link type; PCAPNG is unsupported.
+- Classic PCAP network fields are preserved, with low 16 bits used as LinkType and high bits retained as metadata; Ethernet and LinkTypes 105 (raw 802.11) and 127 (Radiotap) are decoded; PCAPNG is unsupported.
 - `CapturedPacket` carries a PCAP link type or Linux hardware type as distinct alternatives, plus Linux `sll_protocol` separately. These identifiers are not interchangeable. Unsupported hardware types are retained but not decoded.
 - Live capture is Linux-specific through `AF_PACKET`.
 - Live capture uses a fixed 256 KiB receive buffer; larger packets are retained with their truncated captured bytes and original wire length.
@@ -160,13 +161,13 @@ Live capture needs suitable privileges, normally `CAP_NET_RAW` or root. Never ch
 - HTTP/2 and HTTP/3 are not parsed.
 - TLS decryption and certificate-chain parsing are absent; encrypted application data is not inspected.
 - SNI is available only when visible in a plaintext ClientHello; Encrypted ClientHello is not decoded.
-- Linux live capture remains Ethernet-only. Offline Radiotap and raw IEEE 802.11 PCAPs are decoded, but monitor-interface capture, raw-802.11 PCAP FCS metadata, all other Radiotap metadata, several control subtypes, and wireless statistics are **not implemented yet**.
+- Linux hardware-type routing is implemented for AF_PACKET metadata, but capture has not been verified on a physical monitor interface. Raw-802.11 PCAP FCS metadata, other Radiotap metadata, several control subtypes and wireless statistics remain **not implemented yet**.
 - Existing display filters describe IP/transport packets; they do not match wireless MAC frames. The CLI warns and skips wireless packets when an Ethernet-compiled libpcap BPF filter is active.
 - There is no automated GUI test target. Additional test source files not registered by CMake are not part of the standard CTest run.
 
 ## 7. Next planned capability: IEEE 802.11 analysis
 
-**Status: Partially implemented — offline routing, shared decoding, and packet details are available; Linux wireless capture and wireless statistics remain planned.**
+**Status: Partially implemented — offline and Linux hardware-type routing, shared decoding, and packet details are available; physical monitor capture validation and wireless statistics remain planned.**
 
 Planned requirements for a future wireless milestone (not currently implemented):
 
@@ -174,7 +175,7 @@ Planned requirements for a future wireless milestone (not currently implemented)
 2. ~~Add bounded Radiotap header parsing, including present-bit/field alignment handling.~~ Implemented for version 0 headers and known standard field layouts; unknown field layouts are reported without guessing their size.
 3. ~~Add IEEE 802.11 frame-control parsing and management/control/data classification.~~ Implemented for supported header classes and subtypes.
 4. ~~Parse available metadata such as BSSID, transmitter/receiver addresses and SSID information elements.~~ Address roles and SSID parsing are implemented where defined by supported frame layouts. Interpret Radiotap frequency/channel and signal fields where present.
-5. ~~Route raw wireless PCAP frames to the 802.11 decoder, and Radiotap PCAP frames through Radiotap first.~~ Implemented for classic PCAP LinkTypes 105 and 127; Linux hardware types remain explicit and unsupported for wireless routing.
+5. ~~Route raw wireless PCAP frames to the 802.11 decoder, and Radiotap PCAP frames through Radiotap first.~~ Implemented for classic PCAP LinkTypes 105 and 127 and Linux hardware types 801 and 803.
 6. Add monitor capture only for an already configured monitor interface. Do not automatically change interface mode or channel.
 7. ~~Add synthetic 802.11 parser tests and sample fixtures that do not require Wi-Fi hardware, root privileges or access points.~~ Implemented with handcrafted tests and a synthetic Radiotap PCAP fixture.
 8. ~~Surface wireless fields in the GUI packet details without breaking Ethernet packet views.~~ Implemented for offline wireless PCAPs. Add wireless statistics and live-capture workflows in a later milestone.

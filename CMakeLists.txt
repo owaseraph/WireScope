@@ -145,7 +145,7 @@ if(WIRESCOPE_BUILD_TESTS)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(live_capture_tests tests/live_capture_tests.cpp)
-    target_link_libraries(live_capture_tests PRIVATE WireScope::CaptureIO)
+    target_link_libraries(live_capture_tests PRIVATE WireScope::CaptureIO WireScope::Decoder)
     target_link_options(live_capture_tests PRIVATE
       -Wl,--wrap=socket
       -Wl,--wrap=bind

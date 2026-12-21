@@ -22,7 +22,7 @@ Check the current GitHub head before starting a task; branch and commit names in
 
 ## Phase 1 — Wi-Fi capture and datalink-aware architecture
 
-**Status: In progress — explicit offline PCAP routing through Radiotap and 802.11 parsers, shared packet representation, CLI and GUI packet details implemented; Linux wireless live capture and broader metadata/statistics remain planned**
+**Status: In progress — offline PCAP routing, shared representation, CLI/GUI details, and explicit Linux ARPHRD 801/803 routing implemented; physical monitor-interface verification, broader metadata and wireless statistics remain**
 **Suggested branch:** `feat/wifi-monitor-mode`
 
 ### Goal
@@ -32,12 +32,12 @@ Add wireless packet capture from a monitor-mode interface without breaking exist
 ### Work sequence
 
 1. ~~Introduce explicit datalink metadata at capture and packet boundaries.~~ Implemented with distinct PCAP link type, Linux hardware type, and Linux packet protocol metadata; do not infer link type from frame bytes.
-2. ~~Keep decoder dispatch explicit.~~ Ethernet uses the Ethernet decoder; PCAP LinkTypes 105 and 127 use raw 802.11 and Radiotap-aware routes respectively. Other types remain unsupported. Linux live capture currently decodes Ethernet only.
+2. ~~Keep decoder dispatch explicit.~~ Ethernet uses the Ethernet decoder; PCAP LinkTypes 105 and 127 use raw 802.11 and Radiotap-aware routes respectively; Linux hardware types 801 and 803 select raw 802.11 and Radiotap respectively. Other types remain unsupported.
 3. ~~Implement Radiotap parsing as a dedicated core parser, including variable present bitmaps, field alignment, bounds checks, and safe handling of unknown fields. Test it independently.~~ Implemented and tested for version 0 headers and known standard field layouts; unknown layouts are reported as unsupported.
 4. ~~Add focused IEEE 802.11 decoding: frame control and type/subtype, address roles for covered frame types, and management information elements such as SSID. Represent unavailable or ambiguous fields explicitly.~~ Implemented as an independent core parser with management/control/data classification, checked header lengths, defined address roles and SSID information-element parsing for supported management subtypes.
-5. ~~Integrate parsed Radiotap metadata and IEEE 802.11 decoding through shared core APIs.~~ Offline PCAP types 105 and 127 are represented in the shared packet summary; channel frequency and signal strength are read when present. Linux hardware-type routing and broader Radiotap interpretation remain planned.
-6. Add configured monitor-interface capture and improve processing performance. The GUI already shows offline wireless packet details. Live capture ingestion still runs on the GUI thread after queued packet delivery, so include a design for keeping high-rate capture responsive.
-7. ~~Add deterministic synthetic parser and routing tests that need no hardware or privileges, followed by fixture-based regression checks and CLI/Qt-enabled build verification.~~ Implemented for offline PCAP routes with a synthetic Radiotap beacon fixture and Ethernet regression coverage.
+5. ~~Integrate parsed Radiotap metadata and IEEE 802.11 decoding through shared core APIs.~~ Offline PCAP types 105 and 127 and Linux hardware types 801 and 803 are represented in the shared packet summary; channel frequency and signal strength are read when present. Physical monitor-interface validation and broader Radiotap interpretation remain planned.
+6. ~~Route Linux hardware types 801 (raw 802.11) and 803 (Radiotap) from AF_PACKET into the shared wireless decoder without changing interface configuration.~~ Implemented with syscall-wrapper coverage; validate on a physically configured monitor interface before claiming hardware support. Improve processing performance: live capture ingestion still runs on the GUI thread after queued packet delivery.
+7. ~~Add deterministic synthetic parser and routing tests that need no hardware or privileges, followed by fixture-based regression checks and CLI/Qt-enabled build verification.~~ Implemented for offline PCAP and Linux hardware routes with a synthetic Radiotap beacon fixture, syscall-wrapper capture routing coverage, and Ethernet regression coverage.
 8. Update documentation only to describe behavior implemented and verified. Keep implemented features, current limitations, and planned work clearly separated.
 
 ### Offline wireless integration milestone
@@ -70,7 +70,7 @@ The Radiotap integration interprets only channel frequency, dBm signal and the F
 
 ## Phase 2 — Wireless GUI workflows
 
-**Status: Partially implemented for offline captures; wireless statistics and live-capture workflows remain planned.**
+**Status: Partially implemented for offline and routed live packets; physical capture validation and wireless statistics remain planned.**
 
 - Clearly distinguish Ethernet and Wi-Fi capture sources.
 - Show frame type/subtype, BSSID, transmitter, receiver, SSID, channel frequency and signal strength for supported offline PCAP types.
