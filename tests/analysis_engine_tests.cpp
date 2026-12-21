@@ -90,6 +90,17 @@ void test_display_filter() {
     assert(!wirescope::packet_matches_filter(wireless, "tcp", error));
     assert(!wirescope::packet_matches_filter(wireless, "port 0", error));
     assert(!wirescope::packet_matches_filter(wireless, "host 02:00:00:00:00:01", error));
+
+    wireless.decoded.wireless->network_payload_offset = 32U;
+    wireless.decoded.ipv4 = wirescope::Ipv4Info{};
+    wireless.decoded.ipv4->protocol = 6U;
+    wireless.decoded.ipv4->transport = wirescope::TransportInfo{wirescope::TcpInfo{}};
+    wireless.source.address = "192.0.2.10";
+    wireless.source.port = 41000U;
+    wireless.destination.address = "192.0.2.80";
+    wireless.destination.port = 80U;
+    assert(wirescope::packet_matches_filter(wireless, "tcp and port 80", error));
+    assert(wirescope::packet_matches_filter(wireless, "host 192.0.2.10", error));
 }
 
 void test_link_type_routing() {
@@ -254,6 +265,62 @@ void test_wireless_radiotap_fixture_ingestion() {
     assert(truncated.info.find("Radiotap") != std::string::npos);
 }
 
+void test_raw_wireless_data_reaches_network_analysis() {
+    wirescope::AnalysisEngine engine;
+    load_capture(std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-raw-80211-demo.pcap", engine);
+    assert(engine.packets().size() == 6U);
+    assert(engine.dns_messages().size() == 2U);
+
+    const auto& beacon = engine.packets()[0U];
+    const auto* raw_link = std::get_if<wirescope::PcapLinkType>(
+        &beacon.captured.link_type.framing);
+    assert(raw_link != nullptr && raw_link->value == 105U);
+    assert(beacon.decoded.wireless.has_value());
+    assert(beacon.decoded.wireless->encapsulation == wirescope::WirelessEncapsulation::RawIeee80211);
+    assert(beacon.decoded.wireless->ieee80211->ssid ==
+           std::vector<std::uint8_t>({'W', 'i', 'r', 'e', 'S', 'c', 'o', 'p', 'e'}));
+
+    const auto& data = engine.packets()[1U];
+    assert(data.captured.timestamp_us == 2'000'000U);
+    assert(data.captured.bytes.size() == data.captured.wire_length);
+    assert(data.decoded.wireless.has_value());
+    assert(data.decoded.wireless->ieee80211->type == wirescope::Ieee80211FrameType::Data);
+    assert(data.decoded.wireless->network_payload_offset.has_value());
+    assert(data.decoded.ether_type == 0x0800U);
+    assert(data.decoded.ipv4.has_value());
+    assert(data.decoded.ipv4->transport.has_value());
+    assert(data.protocol == "802.11 Data");
+    assert(data.source.address == "192.0.2.10" && data.source.port == 53000U);
+    assert(engine.dns_messages().front().packet_number == data.number);
+    assert(engine.dns_messages().front().message.questions.front().name == "example.com");
+
+    const auto& ipv6_data = engine.packets()[2U];
+    assert(ipv6_data.decoded.wireless->network_payload_offset.has_value());
+    assert(ipv6_data.decoded.ether_type == 0x86DDU);
+    assert(ipv6_data.decoded.ipv6.has_value());
+    assert(ipv6_data.decoded.ipv6->transport.has_value());
+    assert(engine.dns_messages()[1U].source.address == "2001:db8::10");
+
+    assert(engine.packets()[3U].decoded.ipv4.has_value());
+    assert(engine.packets()[3U].decoded.ipv4->transport.has_value());
+    assert(engine.packets()[3U].decoded.ipv4->protocol == 6U);
+    assert(engine.packets()[4U].decoded.ipv4.has_value());
+    assert(!engine.tcp_streams().streams().empty());
+    bool found_wireless_http = false;
+    for (const auto& stream : engine.application_streams()) {
+        for (const auto& message : stream.http_messages) {
+            if (message.request && message.target == "/wireless") found_wireless_http = true;
+        }
+    }
+    assert(found_wireless_http);
+
+    const auto& malformed = engine.packets()[5U];
+    assert(malformed.decoded.wireless.has_value());
+    assert(malformed.decoded.wireless->ieee80211->status ==
+           wirescope::Ieee80211ParseStatus::Ok);
+    assert(malformed.decoded.parse_error == "IEEE 802.11 data: truncated LLC/SNAP header");
+}
+
 } // namespace
 
 int main() {
@@ -263,5 +330,6 @@ int main() {
     test_display_filter();
     test_link_type_routing();
     test_wireless_radiotap_fixture_ingestion();
+    test_raw_wireless_data_reaches_network_analysis();
     std::cout << "Analysis engine tests passed.\n";
 }

@@ -88,6 +88,7 @@ struct WirelessPacketInfo {
     WirelessEncapsulation encapsulation{WirelessEncapsulation::RawIeee80211};
     std::optional<RadiotapHeader> radiotap;
     std::optional<Ieee80211Frame> ieee80211;
+    std::optional<std::size_t> network_payload_offset;
     std::optional<std::uint16_t> channel_frequency_mhz;
     std::optional<std::int8_t> signal_dbm;
 };

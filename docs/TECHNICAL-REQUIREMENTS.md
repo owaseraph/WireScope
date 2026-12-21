@@ -66,10 +66,12 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Parse IEEE 802.11 frame control and supported management, control and data headers independently; derive defined address roles and parse SSID information elements from supported management subtypes.
 - Route PCAP LinkType 127 through Radiotap and then 802.11 parsing at the validated payload offset; route LinkType 105 directly to 802.11 parsing. Preserve both typed results in the shared packet summary.
 - Route AF_PACKET metadata with Linux hardware type 801 directly to raw 802.11 and type 803 through Radiotap, without using `sll_protocol` to guess framing.
+- For valid, unprotected IEEE 802.11 data frames, recognize RFC 1042 LLC/SNAP with zero OUI and EtherType IPv4/IPv6, then run the existing network/transport decoder at the validated inner offset. Preserve the original wireless bytes and typed MAC/Radiotap result. Protected, unknown, and non-IP payloads do not enter IP analysis.
 - Interpret Radiotap channel frequency and dBm signal fields when their known layouts are present; keep absent values unavailable.
 - Enumerate interfaces and optionally request promiscuous mode.
 - Decode Ethernet II, stacked 802.1Q/802.1ad VLAN tags, IPv4, IPv6, supported IPv6 extension headers, TCP and UDP.
 - Retain captured bytes and decoded metadata for GUI inspection.
+- Preserve wireless framing and decoded wireless fields as structured packet data in CLI JSON/CSV exports.
 - Report malformed/truncated packets defensively.
 - Stop live capture cleanly.
 
@@ -165,7 +167,8 @@ Live capture requires `CAP_NET_RAW` in the active user/network namespace and may
 - TLS decryption and certificate-chain parsing are absent; encrypted application data is not inspected.
 - SNI is available only when visible in a plaintext ClientHello; Encrypted ClientHello is not decoded.
 - Linux hardware-type routing is implemented for AF_PACKET metadata, but capture has not been verified on a physical monitor interface. Raw-802.11 PCAP FCS metadata, other Radiotap metadata, several control subtypes and wireless statistics remain **not implemented yet**.
-- Existing display filters describe IP/transport packets; they do not match wireless MAC frames. The CLI warns and skips wireless packets when an Ethernet-compiled libpcap BPF filter is active.
+- Existing display filters describe IP/transport packets and can match wireless frames only after recognized LLC/SNAP IPv4/IPv6 decapsulation. Wireless MAC/BSSID/SSID filters are not implemented. The CLI warns and skips wireless packets when an Ethernet-compiled libpcap BPF filter is active.
+- LLC/SNAP interpretation currently supports only RFC 1042 zero-OUI IPv4/IPv6. Encrypted data, bridge-tunnel SNAP and non-IP wireless payload analysis are not implemented.
 - There is no automated GUI test target. Additional test source files not registered by CMake are not part of the standard CTest run.
 
 ## 7. Next planned capability: IEEE 802.11 analysis

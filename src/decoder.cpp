@@ -85,6 +85,11 @@ void set_parse_error(std::string& current_error, std::string_view new_error) {
                static_cast<std::uint16_t>(bytes[offset + 1U]) << 8U);
 }
 
+void decode_ipv4(std::span<const std::uint8_t> frame, std::size_t ip_offset,
+                 PacketSummary& result);
+void decode_ipv6(std::span<const std::uint8_t> frame, std::size_t ip_offset,
+                 PacketSummary& result);
+
 [[nodiscard]] PacketSummary decode_wireless(
     std::span<const std::uint8_t> bytes,
     std::size_t wire_length,
@@ -146,6 +151,32 @@ void set_parse_error(std::string& current_error, std::string_view new_error) {
     wireless.ieee80211 = parse_ieee80211_frame(frame_bytes);
     if (wireless.ieee80211->status != Ieee80211ParseStatus::Ok) {
         summary.parse_error = "IEEE 802.11: " + wireless.ieee80211->error;
+    } else if (wireless.ieee80211->type == Ieee80211FrameType::Data &&
+               !wireless.ieee80211->protected_frame &&
+               frame_bytes.size() > wireless.ieee80211->header_length) {
+        constexpr std::size_t llc_snap_length = 8U;
+        const std::size_t llc_offset = wireless.ieee80211->header_length;
+        if (!has_bytes(frame_bytes, llc_offset, llc_snap_length)) {
+            summary.parse_error = "IEEE 802.11 data: truncated LLC/SNAP header";
+        } else {
+            constexpr std::array<std::uint8_t, 6> rfc1042_header{
+                0xaaU, 0xaaU, 0x03U, 0x00U, 0x00U, 0x00U};
+            if (std::equal(rfc1042_header.begin(), rfc1042_header.end(),
+                           frame_bytes.begin() + static_cast<std::ptrdiff_t>(llc_offset))) {
+                const std::size_t ether_type_offset = llc_offset + 6U;
+                const std::uint16_t ether_type = read_u16(frame_bytes, ether_type_offset);
+                const std::size_t network_offset = ether_type_offset + 2U;
+                if (ether_type == ether_type_ipv4 || ether_type == ether_type_ipv6) {
+                    wireless.network_payload_offset =
+                        encapsulation == WirelessEncapsulation::Radiotap
+                            ? wireless.radiotap->payload_offset + network_offset
+                            : network_offset;
+                    summary.ether_type = ether_type;
+                    if (ether_type == ether_type_ipv4) decode_ipv4(frame_bytes, network_offset, summary);
+                    else decode_ipv6(frame_bytes, network_offset, summary);
+                }
+            }
+        }
     }
     summary.wireless = std::move(wireless);
     return summary;

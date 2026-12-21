@@ -28,7 +28,9 @@ struct PayloadView {
     std::span<const std::uint8_t> frame,
     bool tcp_payload
 ) {
-    const std::size_t network_offset = 14U + packet.vlan_tags.size() * 4U;
+    const std::size_t network_offset = packet.wireless && packet.wireless->network_payload_offset
+        ? *packet.wireless->network_payload_offset
+        : 14U + packet.vlan_tags.size() * 4U;
     std::size_t ip_header_length = 0U;
     std::size_t transport_length = 0U;
     std::string source_address;
@@ -286,14 +288,14 @@ bool packet_matches_filter(const PacketRecord& packet, const std::string& expres
                 const std::string value = words[index++];
                 std::uint16_t port = 0U;
                 if (!parse_port(value, port)) { error = "invalid port: " + value; return false; }
-                if (packet.decoded.wireless ||
+                if ((packet.decoded.wireless && !packet.decoded.wireless->network_payload_offset) ||
                     (term == "src" && source_port != port) ||
                     (term == "dst" && destination_port != port)) matches = false;
             } else if (term == "port") {
                 const std::string value = words[index++];
                 std::uint16_t port = 0U;
                 if (!parse_port(value, port)) { error = "invalid port: " + value; return false; }
-                if (packet.decoded.wireless ||
+                if ((packet.decoded.wireless && !packet.decoded.wireless->network_payload_offset) ||
                     (source_port != port && destination_port != port)) matches = false;
             } else {
                 const std::string& address = words[index++];

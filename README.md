@@ -11,10 +11,11 @@ Live and offline capture reads in the GUI run in a worker thread. Captured packe
 ### Implemented features — Desktop GUI
 
 - Optional Qt 6 Widgets desktop application (`wirescope-gui`).
-- Open classic Ethernet PCAP files or capture live traffic from a Linux interface.
+- Open classic Ethernet and supported raw 802.11/Radiotap PCAP files or capture live traffic from a Linux interface.
 - Start/stop controls, interface selection and optional promiscuous mode.
 - Packet table with a display filter for protocol, address and port terms.
-- Expandable Ethernet, VLAN, IPv4/IPv6, TCP and UDP protocol trees, including individual TCP flags and IPv6 extension headers.
+- Expandable Ethernet and wireless protocol details, VLAN, IPv4/IPv6, TCP and UDP trees, including individual TCP flags and IPv6 extension headers.
+- Wireless packet details include supported 802.11 frame fields, address roles, visible SSID, and available Radiotap frequency/signal metadata.
 - DNS questions and resource records embedded in the selected packet's protocol tree; HTTP headers and TLS ClientHello metadata are shown for matching TCP conversations.
 - Hexadecimal and ASCII packet-byte viewer.
 - Double-click a TCP connection to follow its directional streams; a packet context menu also offers **Follow TCP stream**. The viewer displays stream counters and separate ASCII/hex payload views.
@@ -28,6 +29,7 @@ Live and offline capture reads in the GUI run in a worker thread. Captured packe
 
 - Classic PCAP offline capture (little-endian and big-endian, microsecond and nanosecond timestamps).
 - Live Linux capture through `AF_PACKET` raw sockets.
+- Explicit PCAP LinkType 105/127 and Linux ARPHRD 801/803 routing. Unprotected 802.11 data frames with RFC 1042 LLC/SNAP IPv4 or IPv6 payloads enter the existing network/transport analysis path.
 - Interface enumeration and optional promiscuous mode.
 - Ethernet II and stacked 802.1Q/802.1ad VLAN headers.
 - IPv4 and IPv6 decoding, including supported IPv6 extension headers.
@@ -58,6 +60,7 @@ WireScope does not decrypt TLS traffic. HTTP body framing and byte counts are re
 - Console summaries for packets, TCP connections, reassembled streams, DNS messages, HTTP messages and TLS ClientHello metadata.
 - JSON export with packet, connection, stream, DNS and application-analysis sections.
 - CSV export with packet-level metadata.
+- CLI JSON and CSV packet rows include structured wireless encapsulation, parse state, frame type/subtype, address roles, SSID bytes, and available Radiotap frequency/signal fields.
 
 ## Requirements
 
@@ -186,8 +189,9 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 - Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Startup diagnostics preserve the failing operation and errno, distinguish permission/interface/socket failures, and provide targeted remediation. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
 - Live AF_PACKET receive uses a 256 KiB buffer and preserves wire length separately if a larger packet is truncated. Timeout setup failures are reported, and RAII closes the socket on every exit.
 - Offline Radiotap and raw IEEE 802.11 frames are routed through the shared decoder and shown in CLI/GUI packet details. Linux hardware types 801 (raw 802.11) and 803 (Radiotap) also route when reported by AF_PACKET. Available Radiotap channel frequency and signal strength are interpreted, and its FCS-present flag is honored. Physical monitor-interface capture has not been verified; no interface mode or channel is changed. Other Radiotap values, raw-802.11 PCAP FCS metadata, several 802.11 control subtypes and wireless statistics are not implemented.
+- For valid, unprotected 802.11 data frames, RFC 1042 LLC/SNAP IPv4 and IPv6 payloads use the existing network/transport analysis. Protected data and non-IP/unknown SNAP payloads remain wireless-only. Wireless data payloads are not decrypted, and bridge-tunnel SNAP OUI variants are not interpreted.
 - The built-in reader rejects capture records larger than 64 MiB.
-- The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. Its IP/transport filters do not match wireless frames. Ethernet-compiled libpcap BPF filters skip wireless packets with a warning. Live capture filtering is evaluated in user space.
+- The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. IP/transport filters can match recognized LLC/SNAP IPv4/IPv6 wireless data; MAC, BSSID and SSID filters are not implemented. Ethernet-compiled libpcap BPF filters skip wireless packets with a warning. Live capture filtering is evaluated in user space.
 - TCP stream reconstruction cannot recover bytes sent before capture began. It retains directional streams independently and does not combine application requests and responses into a single transaction.
 - TCP reassembly buffers are bounded, but packet history and overall analysis state have no retention limit.
 - IP fragment reassembly is absent; fragmented transport datagrams are skipped by application analysis. DNS over TCP, DNS over TLS, and DNS over HTTPS are not decoded.
@@ -197,7 +201,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Planned features
 
-The next planned milestone is physical validation of the existing wireless capture route on already configured monitor interfaces, then broader Radiotap metadata and wireless statistics. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
+The next planned milestone is physical validation of the existing wireless route on an already configured monitor interface, followed by broader Radiotap metadata and wireless statistics. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
 
 ## Project layout
 

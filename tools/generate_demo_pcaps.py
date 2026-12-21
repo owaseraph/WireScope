@@ -25,6 +25,11 @@ def ethernet_ipv4(src: str, dst: str, proto: int, payload: bytes) -> bytes:
     src_mac, dst_mac = (CLIENT_MAC, SERVER_MAC) if src.endswith(".10") else (SERVER_MAC, CLIENT_MAC)
     return dst_mac + src_mac + struct.pack("!H", 0x0800) + hdr + payload
 
+def ethernet_ipv6(src: str, dst: str, proto: int, payload: bytes) -> bytes:
+    src_ip, dst_ip = ipaddress.IPv6Address(src).packed, ipaddress.IPv6Address(dst).packed
+    header = struct.pack("!IHBB16s16s", 6 << 28, len(payload), proto, 64, src_ip, dst_ip)
+    return SERVER_MAC + CLIENT_MAC + struct.pack("!H", 0x86DD) + header + payload
+
 def udp(src_port: int, dst_port: int, payload: bytes) -> bytes:
     return struct.pack("!HHHH", src_port, dst_port, 8 + len(payload), 0) + payload
 
@@ -115,6 +120,49 @@ def make_wireless(path: Path) -> None:
         wire_lengths=[len(beacon), 12],
     )
 
+def make_wireless_raw(path: Path) -> None:
+    broadcast = bytes.fromhex("ffffffffffff")
+    access_point = bytes.fromhex("0200000000aa")
+    station = bytes.fromhex("020000000010")
+    beacon_header = struct.pack("<HH", 0x0080, 0)
+    beacon_header += broadcast + access_point + access_point + struct.pack("<H", 0x0010)
+    beacon = beacon_header + struct.pack("<QHH", 1_000_000, 100, 0x0001)
+    beacon += b"\x00\x09WireScope\x01\x04\x82\x84\x8b\x96"
+
+    def data_frame(to_ds: bool, sequence: int, ip_packet: bytes,
+                   ether_type: int = 0x0800) -> bytes:
+        frame_control = 0x0108 if to_ds else 0x0208
+        if to_ds:
+            addresses = access_point + station + access_point
+        else:
+            addresses = station + access_point + access_point
+        header = struct.pack("<HH", frame_control, 0) + addresses
+        header += struct.pack("<H", sequence << 4)
+        snap = bytes.fromhex("aaaa03000000") + struct.pack("!H", ether_type)
+        return header + snap + ip_packet
+
+    dns_ethernet = ethernet_ipv4(
+        "192.0.2.10", "192.0.2.53", 17, udp(53000, 53, dns_query()))
+    wireless_dns = data_frame(True, 2, dns_ethernet[14:])
+    dns_ipv6 = ethernet_ipv6(
+        "2001:db8::10", "2001:db8::53", 17, udp(53001, 53, dns_query()))
+    wireless_dns_ipv6 = data_frame(True, 3, dns_ipv6[14:], 0x86DD)
+    request = b"GET /wireless HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+    response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    wireless_http_request = data_frame(True, 3, ethernet_ipv4(
+        "192.0.2.10", "192.0.2.80", 6, tcp(41000, 80, 2001, request))[14:])
+    wireless_http_response = data_frame(False, 4, ethernet_ipv4(
+        "192.0.2.80", "192.0.2.10", 6, tcp(80, 41000, 9001, response))[14:])
+
+    # A malformed LLC/SNAP prefix is retained as an 802.11 packet with an error.
+    malformed_header = struct.pack("<HH", 0x0108, 0)
+    malformed_header += access_point + station + access_point + struct.pack("<H", 6 << 4)
+    malformed_data = malformed_header + b"\xaa\xaa\x03"
+    write_pcap(path, [(1, beacon), (2, wireless_dns), (3, wireless_dns_ipv6),
+                      (4, wireless_http_request), (5, wireless_http_response),
+                      (6, malformed_data)],
+               link_type=105)
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", default="fixtures")
@@ -123,11 +171,20 @@ def main() -> None:
         action="store_true",
         help="write only the synthetic Radiotap/802.11 fixture",
     )
+    parser.add_argument(
+        "--wireless-raw-only",
+        action="store_true",
+        help="write only the synthetic raw 802.11 fixture",
+    )
     args = parser.parse_args()
     out = Path(args.output_dir)
     if args.wireless_only:
         make_wireless(out / "wireless-radiotap-demo.pcap")
         print(f"Wrote wireless demo capture to {out.resolve()}")
+        return
+    if args.wireless_raw_only:
+        make_wireless_raw(out / "wireless-raw-80211-demo.pcap")
+        print(f"Wrote raw 802.11 demo capture to {out.resolve()}")
         return
     make_dns(out / "dns-demo.pcap")
     make_http(out / "http-demo.pcap")

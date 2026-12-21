@@ -76,6 +76,8 @@ Fixtures are stored in `fixtures/` and are safe synthetic examples:
 - `dns-demo.pcap`: DNS A query and response.
 - `http-demo.pcap`: HTTP request/response.
 - `tls-clienthello-demo.pcap`: ClientHello with SNI and ALPN metadata.
+- `wireless-radiotap-demo.pcap`: Radiotap beacon with SSID/frequency/signal followed by a truncated Radiotap record.
+- `wireless-raw-80211-demo.pcap`: raw 802.11 beacon, unprotected data carrying LLC/SNAP IPv4/IPv6 DNS and IPv4 HTTP, and a truncated LLC/SNAP record.
 
 Regenerate using:
 
@@ -92,6 +94,9 @@ The original development captures `tcp-test.pcap` and `ipv6-loopback.pcap` are u
 ./build/wirescope fixtures/dns-demo.pcap --export-json /tmp/wirescope-dns.json
 ./build/wirescope fixtures/http-demo.pcap --export-json /tmp/wirescope-http.json
 ./build/wirescope fixtures/tls-clienthello-demo.pcap --export-json /tmp/wirescope-tls.json
+./build/wirescope fixtures/wireless-radiotap-demo.pcap --export-json /tmp/wirescope-radiotap.json
+./build/wirescope fixtures/wireless-raw-80211-demo.pcap \
+  --export-json /tmp/wirescope-wireless.json --export-csv /tmp/wirescope-wireless.csv
 ```
 
 Validate JSON syntax with:
@@ -100,6 +105,8 @@ Validate JSON syntax with:
 python -m json.tool /tmp/wirescope-dns.json >/dev/null
 python -m json.tool /tmp/wirescope-http.json >/dev/null
 python -m json.tool /tmp/wirescope-tls.json >/dev/null
+python -m json.tool /tmp/wirescope-radiotap.json >/dev/null
+python -m json.tool /tmp/wirescope-wireless.json >/dev/null
 ```
 
 If `tcp-test.pcap` and `ipv6-loopback.pcap` are present locally, also test them. Expected historical characteristics are documented in the project's development notes/README; verify packet counts and protocol behavior against the actual files.
@@ -127,9 +134,9 @@ Current implementation note: capture reads run in a worker thread, but packet in
 
 The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, Linux namespace collisions, separate captured/wire lengths and safe retention of unsupported link types. These checks are synthetic and require no capture privileges.
 
-`wireless-radiotap-demo.pcap` is a synthetic classic PCAP with LinkType 127. It contains a beacon with an SSID, channel frequency and signal-strength fields, followed by a truncated Radiotap record. `analysis_engine_tests` reads it through the actual PCAP reader and shared analysis engine.
+`wireless-radiotap-demo.pcap` is a synthetic classic PCAP with LinkType 127. It contains a beacon with an SSID, channel frequency and signal-strength fields, followed by a truncated Radiotap record. `wireless-raw-80211-demo.pcap` uses LinkType 105 and includes a beacon, unprotected data frames carrying RFC 1042 LLC/SNAP IPv4/IPv6 DNS and IPv4 HTTP, and a malformed short LLC/SNAP payload. `analysis_engine_tests` reads both through the actual PCAP reader and shared analysis engine; it checks metadata retention, DNS/HTTP analysis from wireless data, and malformed-record retention.
 
-Wireless records do not satisfy the existing IP, transport-port or IP-host display filters. The CLI skips wireless records when a libpcap Ethernet BPF expression is active and prints a warning.
+Wireless management/control and undecapsulated data records do not satisfy IP/transport filters. Valid unprotected LLC/SNAP IPv4/IPv6 data uses the existing IP, port and host filters. MAC/BSSID/SSID filters remain unimplemented. The CLI skips all wireless records when a libpcap Ethernet BPF expression is active and prints a warning.
 
 On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks successful initialization, `EACCES` and `EPERM` socket creation, `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`ESOCKTNOSUPPORT` unsupported AF_PACKET results, invalid and down interfaces, bind/configuration/receive failures, unexpected socket termination, unsupported hardware diagnostics, link metadata, distinct captured/wire lengths, stop behavior and descriptor cleanup. It also checks the shared CLI/GUI diagnostic formatter includes the executable-specific `setcap` command and returns a nonzero failure status. Frontend event wiring and CLI `/proc/self/exe` resolution remain covered by the build and manual checks rather than a dedicated GUI/CLI test target.
 
@@ -143,7 +150,7 @@ Live-capture startup diagnostics are driven by actual kernel operation results. 
 
 Linux wireless route tests use syscall wrappers and do not require changing interface configuration. Physical monitor-interface capture still requires manual validation on a preconfigured interface; tests must not change interface mode or channel.
 
-Monitor-mode capture is planned to use an already configured monitor interface. Tests and application workflows must not automatically change interface mode or channel.
+Monitor-mode capture uses an already configured monitor interface. Tests and application workflows must not automatically change interface mode or channel. Synthetic AF_PACKET tests prove metadata routing, but cannot verify driver behavior. For physical validation, first inspect an already configured interface with `ip -details link show dev <iface>` and `iw dev <iface> info`; confirm it is up, already in monitor mode and on the intended channel. Capture existing traffic without changing configuration, then confirm packet count, reported hardware framing, visible Radiotap fields and 802.11 details against an independent decoder if available. Record interface, kernel/driver and observed framing. Do not treat an idle/no-packet capture as proof of a decoder failure.
 
 ## 8. Completion criteria
 
