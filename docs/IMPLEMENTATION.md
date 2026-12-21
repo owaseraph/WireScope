@@ -22,7 +22,7 @@ Check the current GitHub head before starting a task; branch and commit names in
 
 ## Phase 1 — Wi-Fi capture and datalink-aware architecture
 
-**Status: In progress — offline PCAP routing, shared representation, CLI/GUI details, explicit Linux ARPHRD 801/803 routing, and structured live-capture diagnostics implemented; physical monitor-interface verification, broader metadata and wireless statistics remain**
+**Status: In progress — offline PCAP routing, shared representation, CLI/GUI details, explicit Linux ARPHRD 801/803 routing, structured live-capture diagnostics and wireless statistics implemented; physical monitor-interface verification and broader metadata remain**
 **Suggested branch:** `feat/wifi-monitor-mode`
 
 ### Goal
@@ -71,24 +71,39 @@ The Radiotap integration interprets only channel frequency, dBm signal and the F
 
 ## Phase 2 — Wireless GUI workflows
 
-**Status: Partially implemented for offline and routed live packets; physical capture validation and wireless statistics remain planned.**
+**Status: Partially implemented for offline and routed live packets; shared wireless statistics are implemented. Physical capture validation remains planned.**
 
 - Clearly distinguish Ethernet and Wi-Fi capture sources.
 - Show frame type/subtype, BSSID, transmitter, receiver, SSID, channel frequency and signal strength for supported offline PCAP types.
-- Add wireless protocol distribution and top observed BSSID statistics.
+- ~~Add wireless protocol distribution and top observed BSSID statistics.~~ Shared frame type/subtype and per-BSSID packet, SSID, channel-frequency and signal summaries are available in the GUI Statistics tab.
 - Provide a concise warning when a frame type is unsupported or metadata is unavailable.
 - Keep wireless-specific columns optional/configurable so Ethernet views remain readable.
 
 ### Wireless data-to-analysis and reporting milestone
 
-**Status: Implemented offline — valid unprotected data frames with RFC 1042 LLC/SNAP IPv4/IPv6 enter the existing network and transport analysis. CLI JSON/CSV retain structured wireless fields; live routing is covered synthetically. Physical monitor-interface behavior remains unverified.**
+**Status: Implemented — valid unprotected data frames with RFC 1042 LLC/SNAP IPv4/IPv6 enter the existing network and transport analysis. CLI JSON/CSV retain structured wireless fields; live routing and statistics are covered synthetically. Physical monitor-interface behavior remains unverified.**
 
 - Preserve explicit PCAP and Linux hardware namespaces and retain original captured bytes and metadata.
 - Decode SNAP IPv4/IPv6 only after validating the complete 802.11 data header and SNAP header. Protected and unknown/non-IP payloads remain wireless-only.
 - Reuse existing IP, TCP, UDP, DNS, HTTP and TLS analysis after the validated inner offset; do not add wireless-specific copies of those parsers.
 - Export wireless encapsulation, parser status, frame type/subtype, receiver/transmitter/BSSID, SSID bytes and available frequency/signal as structured CLI fields.
 - Verify raw LinkType 105 PCAP reading through AnalysisEngine, malformed payload retention, wireless DNS analysis, live syscall-double metadata ingestion and Ethernet regressions.
-- Keep FCS interpretation for raw LinkType 105, broader management/control coverage, decryption, MAC/BSSID/SSID filters, wireless statistics and hardware validation as separate work.
+- Keep FCS interpretation for raw LinkType 105, broader Radiotap metadata, decryption, MAC/BSSID/SSID filters and hardware validation as separate work.
+
+### Wireless statistics milestone
+
+**Status: Implemented — deterministic `AnalysisEngine` aggregates are displayed in the GUI Statistics → Wireless tab; shared analysis tests cover raw and Radiotap fixtures. Physical monitor-interface validation remains pending.**
+
+- Count successfully parsed wireless frames by 802.11 type/subtype.
+- Group frames by defined, non-group BSSID and report packet counts, distinct observed SSID bytes, channel-frequency observations, and signal sample count/minimum/mean/maximum where available. Wildcard/multicast address observations remain in frame distribution only; PS-Poll and CF-End BSSID roles are explicit.
+- Preserve unknown signal and channel metadata as unavailable, and show raw SSID bytes as hexadecimal in the GUI.
+- Limit the GUI BSSID list to the 20 busiest entries while retaining complete aggregates in the shared API.
+- Cache the shared aggregate and increment it during ingestion after first use, avoiding a full capture rescan on each GUI refresh. Aggregate storage follows retained packet history; capture retention remains unbounded pending the hardening milestone.
+- Scope: shared API and GUI only. CLI wireless JSON/CSV remains per-packet metadata, not an aggregate report.
+
+### Next wireless milestone decision
+
+Prioritize **wireless device and management relationships** over adding a CLI duplicate of aggregate reporting: the shared model already supports GUI statistics and future frontends. Extend role evidence carefully from supported management and data frames (AP/BSSID versus station/transmitter/receiver), surface association/probe/authentication observations with explicit confidence and incomplete states, and add deterministic capture-level relationships. Avoid presenting a complete station association or authentication state when packets are missing. Physical monitor-interface validation remains an owner/hardware check and broader Radiotap support can be selected from real driver captures.
 
 ## Phase 3 — Product hardening
 

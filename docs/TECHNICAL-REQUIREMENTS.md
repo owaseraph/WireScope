@@ -72,6 +72,7 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Decode Ethernet II, stacked 802.1Q/802.1ad VLAN tags, IPv4, IPv6, supported IPv6 extension headers, TCP and UDP.
 - Retain captured bytes and decoded metadata for GUI inspection.
 - Preserve wireless framing and decoded wireless fields as structured packet data in CLI JSON/CSV exports.
+- Aggregate successfully parsed wireless frame type/subtype counts and per-BSSID packet, observed SSID-byte, available channel-frequency, and signal min/mean/max statistics in `AnalysisEngine`; show them in the GUI while keeping unavailable values explicit.
 - Report malformed/truncated packets defensively.
 - Stop live capture cleanly.
 
@@ -166,24 +167,26 @@ Live capture requires `CAP_NET_RAW` in the active user/network namespace and may
 - HTTP/2 and HTTP/3 are not parsed.
 - TLS decryption and certificate-chain parsing are absent; encrypted application data is not inspected.
 - SNI is available only when visible in a plaintext ClientHello; Encrypted ClientHello is not decoded.
-- Linux hardware-type routing is implemented for AF_PACKET metadata, but capture has not been verified on a physical monitor interface. Raw-802.11 PCAP FCS metadata, other Radiotap metadata, several control subtypes and wireless statistics remain **not implemented yet**.
+- Linux hardware-type routing is implemented for AF_PACKET metadata, but capture has not been verified on a physical monitor interface. Raw-802.11 PCAP FCS metadata and other Radiotap metadata remain **not implemented yet**. Wireless statistics include only successfully parsed frames and fields present in captured metadata.
+- Wireless aggregate statistics are exposed through `AnalysisEngine` and the GUI Statistics tab. The CLI exports wireless fields per packet but does not provide a wireless aggregate report.
 - Existing display filters describe IP/transport packets and can match wireless frames only after recognized LLC/SNAP IPv4/IPv6 decapsulation. Wireless MAC/BSSID/SSID filters are not implemented. The CLI warns and skips wireless packets when an Ethernet-compiled libpcap BPF filter is active.
 - LLC/SNAP interpretation currently supports only RFC 1042 zero-OUI IPv4/IPv6. Encrypted data, bridge-tunnel SNAP and non-IP wireless payload analysis are not implemented.
-- There is no automated GUI test target. Additional test source files not registered by CMake are not part of the standard CTest run.
+- There is no automated full GUI workflow test target; the offscreen `statistics_widget_tests` target covers wireless Statistics widget population when Qt is available. Additional unregistered test sources are not part of the standard CTest run.
 
-## 7. Next planned capability: IEEE 802.11 analysis
+## 7. Wireless analysis status
 
-**Status: Partially implemented — offline and Linux hardware-type routing, shared decoding, and packet details are available; physical monitor capture validation and wireless statistics remain planned.**
+**Status: Implemented for offline analysis and synthetic Linux routing — shared wireless decoding, packet details, AnalysisEngine/GUI wireless statistics, and per-packet CLI wireless exports are available. The CLI does not summarize wireless aggregates. Physical monitor capture validation remains planned.**
 
-Planned requirements for a future wireless milestone (not currently implemented):
+Wireless coverage and remaining work:
 
 1. Preserve Ethernet and PCAP behavior without regression.
 2. ~~Add bounded Radiotap header parsing, including present-bit/field alignment handling.~~ Implemented for version 0 headers and known standard field layouts; unknown field layouts are reported without guessing their size.
 3. ~~Add IEEE 802.11 frame-control parsing and management/control/data classification.~~ Implemented for supported header classes and subtypes.
 4. ~~Parse available metadata such as BSSID, transmitter/receiver addresses and SSID information elements.~~ Address roles and SSID parsing are implemented where defined by supported frame layouts. Interpret Radiotap frequency/channel and signal fields where present.
 5. ~~Route raw wireless PCAP frames to the 802.11 decoder, and Radiotap PCAP frames through Radiotap first.~~ Implemented for classic PCAP LinkTypes 105 and 127 and Linux hardware types 801 and 803.
-6. Add monitor capture only for an already configured monitor interface. Do not automatically change interface mode or channel.
+6. Monitor capture uses only an already configured interface. Physical driver validation remains pending; do not automatically change interface mode or channel.
 7. ~~Add synthetic 802.11 parser tests and sample fixtures that do not require Wi-Fi hardware, root privileges or access points.~~ Implemented with handcrafted tests and a synthetic Radiotap PCAP fixture.
-8. ~~Surface wireless fields in the GUI packet details without breaking Ethernet packet views.~~ Implemented for offline wireless PCAPs and routed live packets. Add wireless statistics and physical monitor-interface validation in a later milestone.
+8. ~~Surface wireless fields in the GUI packet details without breaking Ethernet packet views.~~ Implemented for offline wireless PCAPs and routed live packets.
+9. ~~Add deterministic shared wireless statistics and show frame subtype and per-BSSID observations in the GUI.~~ Implemented for successfully parsed frames and available metadata.
 
 Detailed delivery phases are in `IMPLEMENTATION.md`.

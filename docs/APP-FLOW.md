@@ -127,6 +127,7 @@ The Statistics view summarizes the current capture:
 - Protocol distribution.
 - Top TCP conversations.
 - Traffic timeline.
+- Wireless frame type/subtype counts and per-BSSID packet totals, observed SSID bytes, available channel frequencies, and signal range/mean.
 
 Statistics must derive from captured/decoded records and use explicit units. Missing data must not be replaced with invented values.
 
@@ -170,11 +171,11 @@ The UI must handle these states explicitly:
 - Capture stopped: preserve the captured data and statistics.
 - Live receive truncation: preserve the captured prefix and report captured length separately from wire length.
 
-## 8. Planned wireless flow
+## 8. Wireless flow
 
-**Partially implemented.** Offline classic PCAP LinkTypes 105 and 127 route through the shared raw 802.11 and Radiotap-aware decoders. AF_PACKET packets reporting Linux hardware types 801 or 803 use the same shared route. Packet details show supported frame type/subtype, address roles, SSID, channel frequency and signal strength. Physical monitor-interface capture has not been verified, and wireless statistics remain planned.
+**Implemented for offline analysis and synthetic Linux routing.** Offline classic PCAP LinkTypes 105 and 127 route through the shared raw 802.11 and Radiotap-aware decoders. AF_PACKET packets reporting Linux hardware types 801 or 803 use the same shared route. Packet details show supported frame type/subtype, address roles, SSID, channel frequency and signal strength. The Statistics tab includes parsed frame subtype counts and per-BSSID observations. Physical monitor-interface capture has not been verified.
 
-Valid unprotected wireless data frames with RFC 1042 LLC/SNAP IPv4 or IPv6 payloads continue into the existing network, transport and application analysis. Protected or unrecognized payloads remain wireless-only. The remaining sequence is to verify the existing route on an already configured monitor interface, expand supported Radiotap metadata and add wireless statistics. Live-capture startup diagnostics are shared with Ethernet capture and do not change interface configuration. Synthetic parser and PCAP tests require no radio hardware or privileges.
+Valid unprotected wireless data frames with RFC 1042 LLC/SNAP IPv4 or IPv6 payloads continue into the existing network, transport and application analysis. Protected or unrecognized payloads remain wireless-only. Wireless statistics count successfully parsed frames and aggregate only metadata present in the capture. The GUI displays the 20 busiest BSSIDs and summarizes SSID/frequency cells when they contain more values; the full aggregate remains available through `AnalysisEngine`. The CLI still exports wireless metadata per packet and has no aggregate wireless report. Remaining work is physical monitor-interface validation and broader Radiotap metadata support. Live-capture startup diagnostics are shared with Ethernet capture and do not change interface configuration. Synthetic parser and PCAP tests require no radio hardware or privileges.
 
 ```text
 Choose an existing monitor-mode interface

@@ -188,7 +188,8 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 - `CapturedPacket` carries a distinct PCAP link type or Linux hardware type, plus Linux `sll_protocol` separately. Linux live capture obtains both from `sockaddr_ll`; the namespaces are not interchangeable.
 - Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Startup diagnostics preserve the failing operation and errno, distinguish permission/interface/socket failures, and provide targeted remediation. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
 - Live AF_PACKET receive uses a 256 KiB buffer and preserves wire length separately if a larger packet is truncated. Timeout setup failures are reported, and RAII closes the socket on every exit.
-- Offline Radiotap and raw IEEE 802.11 frames are routed through the shared decoder and shown in CLI/GUI packet details. Linux hardware types 801 (raw 802.11) and 803 (Radiotap) also route when reported by AF_PACKET. Available Radiotap channel frequency and signal strength are interpreted, and its FCS-present flag is honored. Physical monitor-interface capture has not been verified; no interface mode or channel is changed. Other Radiotap values, raw-802.11 PCAP FCS metadata, several 802.11 control subtypes and wireless statistics are not implemented.
+- Offline Radiotap and raw IEEE 802.11 frames are routed through the shared decoder and shown in CLI/GUI packet details. Linux hardware types 801 (raw 802.11) and 803 (Radiotap) also route when reported by AF_PACKET. Available Radiotap channel frequency and signal strength are interpreted, and its FCS-present flag is honored. The GUI Statistics → Wireless view summarizes parsed frame type/subtypes and per-BSSID packet, SSID-byte, channel-frequency and available signal observations. Physical monitor-interface capture has not been verified; no interface mode or channel is changed. Other Radiotap values and raw-802.11 PCAP FCS metadata are not interpreted.
+- Wireless aggregate statistics are available in the shared `AnalysisEngine` API and GUI only. CLI JSON/CSV currently exports wireless metadata per packet and does not provide aggregate wireless reports.
 - For valid, unprotected 802.11 data frames, RFC 1042 LLC/SNAP IPv4 and IPv6 payloads use the existing network/transport analysis. Protected data and non-IP/unknown SNAP payloads remain wireless-only. Wireless data payloads are not decrypted, and bridge-tunnel SNAP OUI variants are not interpreted.
 - The built-in reader rejects capture records larger than 64 MiB.
 - The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. IP/transport filters can match recognized LLC/SNAP IPv4/IPv6 wireless data; MAC, BSSID and SSID filters are not implemented. Ethernet-compiled libpcap BPF filters skip wireless packets with a warning. Live capture filtering is evaluated in user space.
@@ -197,11 +198,11 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 - IP fragment reassembly is absent; fragmented transport datagrams are skipped by application analysis. DNS over TCP, DNS over TLS, and DNS over HTTPS are not decoded.
 - HTTP/2 and HTTP/3 are not parsed. TLS decryption and certificate-chain parsing are absent.
 - TLS SNI is available only when visible in a plaintext ClientHello; Encrypted ClientHello is not decoded.
-- There is no automated GUI test target. Some test source files are not registered with CMake and are not run by the standard CTest suite.
+- There is no automated full GUI workflow test. The offscreen `statistics_widget_tests` target covers wireless Statistics widget population when Qt is available; interactive desktop behavior still needs the manual checklist. Some test source files are not registered with CMake and are not run by the standard CTest suite.
 
 ## Planned features
 
-The next planned milestone is physical validation of the existing wireless route on an already configured monitor interface, followed by broader Radiotap metadata and wireless statistics. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
+The next planned milestone is physical validation of the existing wireless route on an already configured monitor interface, followed by broader Radiotap metadata. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
 
 ## Project layout
 
