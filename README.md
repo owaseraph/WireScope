@@ -181,7 +181,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 - `CapturedPacket` carries a distinct PCAP link type or Linux hardware type, plus Linux `sll_protocol` separately. Linux live capture obtains both from `sockaddr_ll`; the namespaces are not interchangeable.
 - Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
 - Live AF_PACKET receive uses a 256 KiB buffer and preserves wire length separately if a larger packet is truncated. Timeout setup failures are reported, and RAII closes the socket on every exit.
-- A bounded version 0 Radiotap header parser is available, but it does not interpret all metadata or decode IEEE 802.11 frames. Wireless packet routing and Wi-Fi monitor-mode capture are not implemented.
+- Bounded standalone parsers are available for version 0 Radiotap headers and supported IEEE 802.11 MAC frame headers, including management SSID elements. They do not interpret all Radiotap metadata or connect wireless packets to analysis. Wireless packet routing and Wi-Fi monitor-mode capture are not implemented.
 - The built-in reader rejects capture records larger than 64 MiB.
 - The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. Live capture filtering is evaluated in user space.
 - TCP stream reconstruction cannot recover bytes sent before capture began. It retains directional streams independently and does not combine application requests and responses into a single transaction.
@@ -193,7 +193,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Planned features
 
-The next planned milestone is IEEE 802.11 analysis: focused frame-control, address-role, and management information-element decoding (including SSID); then separate wireless packet routing, shared-core integration, and GUI presentation. Radiotap header parsing and its deterministic tests are implemented. Initial monitor-mode capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
+The next planned milestone is wireless packet routing, interpretation of supported Radiotap metadata, and shared-core integration for the standalone parsers. GUI presentation and monitor-mode capture follow. Initial monitor-mode capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
 
 ## Project layout
 
@@ -207,7 +207,10 @@ WireScope/
 │   ├── decoder.hpp
 │   ├── dns_parser.hpp
 │   ├── http_parser.hpp
+│   ├── ieee80211_parser.hpp
+│   ├── link_type.hpp
 │   ├── pcap_io.hpp
+│   ├── radiotap_parser.hpp
 │   ├── tcp_reassembler.hpp
 │   ├── tcp_tracker.hpp
 │   └── tls_parser.hpp
@@ -223,6 +226,8 @@ WireScope/
 ├── src/
 │   ├── analysis_engine.cpp
 │   ├── decoder.cpp
+│   ├── ieee80211_parser.cpp
+│   ├── radiotap_parser.cpp
 │   ├── dns_parser.cpp
 │   ├── http_parser.cpp
 │   ├── main.cpp

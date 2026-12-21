@@ -38,7 +38,7 @@ Qt is optional. If `qt6-base` is installed, CMake should configure `wirescope-gu
 
 ## 3. Current automated test targets
 
-CMake registers eight portable CTest executables and adds `live_capture_tests` on Linux (nine tests on Linux):
+CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux (ten tests on Linux):
 
 | Test | Responsibility |
 |---|---|
@@ -50,6 +50,7 @@ CMake registers eight portable CTest executables and adds `live_capture_tests` o
 | `analysis_engine_tests` | End-to-end ingestion using bundled captures and display-filter checks |
 | `pcap_io_tests` | Classic PCAP link-type preservation |
 | `radiotap_tests` | Radiotap version, present bitmaps, field alignment, bounds and unsupported layouts |
+| `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements and malformed inputs |
 | `live_capture_tests` | AF_PACKET capture metadata, truncation, stop/error handling and cleanup using syscall doubles |
 
 Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is currently no automated GUI test target. GUI verification is covered by the manual checklist below.
@@ -128,17 +129,14 @@ The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, 
 
 On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks link metadata, distinct captured/wire lengths, receive errors, stop behavior and descriptor cleanup.
 
-## 7. Implemented Radiotap and planned 802.11 tests
+## 7. Implemented wireless parser tests
 
 `radiotap_tests` uses handcrafted bytes and verifies the bounded version 0 header parser, extended present bitmaps, known field layouts including TLV, alignment, truncation and explicit unsupported-field results. The parser does not decode IEEE 802.11 frames or interpret all Radiotap metadata.
 
+`ieee80211_tests` uses handcrafted bytes to check management/control/data classification, DS address roles, four-address and QoS header lengths, SSID extraction including empty SSIDs, and truncated or malformed input. The parser does not connect wireless frames to capture or analysis routing.
+
 Remaining wireless parser tests must be handcrafted and deterministic:
 
-- IEEE 802.11 frame control parsing.
-- Management, control and data frame classification.
-- Address/BSSID selection for relevant frame types.
-- SSID information-element parsing, including hidden/empty SSIDs.
-- Malformed information-element lengths and truncated frames.
 - Correct routing by datalink type (Ethernet vs Radiotap); never decode Radiotap bytes as Ethernet.
 
 These tests must not require a monitor-mode adapter, root, an access point or live radio traffic.
