@@ -1,6 +1,7 @@
 #include "wirescope/analysis_engine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <limits>
 #include <sstream>
@@ -107,6 +108,180 @@ struct PayloadView {
 
 [[nodiscard]] bool is_group_mac(const MacAddress& address) noexcept {
     return (address.front() & 0x01U) != 0U;
+}
+
+void accumulate_relationship_evidence(
+    std::vector<WirelessRelationshipEvidence>& evidence,
+    const PacketRecord& packet) {
+    if (!packet.decoded.wireless || !packet.decoded.wireless->ieee80211) return;
+    const auto& frame = *packet.decoded.wireless->ieee80211;
+    if (frame.status != Ieee80211ParseStatus::Ok) return;
+    const auto usable = [](const std::optional<MacAddress>& address) {
+        return address && !is_group_mac(*address);
+    };
+    const auto add = [&](WirelessEvidenceKind kind,
+                         std::optional<MacAddress> station,
+                         std::optional<MacAddress> bssid) {
+        evidence.push_back({packet.number, packet.captured.timestamp_us, kind,
+            std::move(station), std::move(bssid), frame.transmitter, frame.receiver,
+            frame.ssid, frame.management_status_code, frame.management_reason_code,
+            frame.sequence_number, frame.fragment_number, frame.retry});
+    };
+    const auto peer_for_bssid = [&](const std::optional<MacAddress>& bssid)
+        -> std::optional<MacAddress> {
+        if (!bssid) return std::nullopt;
+        if (frame.address1 && *frame.address1 == *bssid && usable(frame.address2))
+            return frame.address2;
+        if (frame.address2 && *frame.address2 == *bssid && usable(frame.address1))
+            return frame.address1;
+        return std::nullopt;
+    };
+
+    if (frame.type == Ieee80211FrameType::Management) {
+        const auto bssid = usable(frame.bssid) ? frame.bssid : std::nullopt;
+        switch (frame.subtype) {
+        case 8U: add(WirelessEvidenceKind::BeaconAdvertisement, std::nullopt, bssid); break;
+        case 4U:
+            add(WirelessEvidenceKind::ProbeRequest,
+                usable(frame.transmitter) ? frame.transmitter : std::nullopt, bssid);
+            break;
+        case 5U:
+            add(WirelessEvidenceKind::ProbeResponse,
+                usable(frame.receiver) ? frame.receiver : std::nullopt, bssid);
+            break;
+        case 0U: case 2U:
+            add(WirelessEvidenceKind::AssociationRequest,
+                usable(frame.transmitter) ? frame.transmitter : std::nullopt, bssid);
+            break;
+        case 1U: case 3U:
+            if (frame.management_status_code) {
+                add(*frame.management_status_code == 0U
+                        ? WirelessEvidenceKind::AssociationResponseAccepted
+                        : WirelessEvidenceKind::AssociationResponseRejected,
+                    usable(frame.receiver) ? frame.receiver : std::nullopt, bssid);
+            }
+            break;
+        case 11U: add(WirelessEvidenceKind::AuthenticationFrame,
+                       peer_for_bssid(bssid), bssid); break;
+        case 10U:
+            add(WirelessEvidenceKind::DisassociationNotice,
+                peer_for_bssid(bssid), bssid);
+            break;
+        case 12U:
+            add(WirelessEvidenceKind::DeauthenticationNotice,
+                peer_for_bssid(bssid), bssid);
+            break;
+        default: break;
+        }
+    } else if (frame.type == Ieee80211FrameType::Data && usable(frame.bssid)) {
+        if (frame.to_ds && !frame.from_ds && usable(frame.transmitter))
+            add(WirelessEvidenceKind::DataToBssid, frame.transmitter, frame.bssid);
+        else if (frame.from_ds && !frame.to_ds && usable(frame.receiver))
+            add(WirelessEvidenceKind::DataFromBssid, frame.receiver, frame.bssid);
+    }
+}
+
+void accumulate_wireless_relationships(
+    std::vector<WirelessDeviceObservation>& devices,
+    std::map<MacAddress, std::size_t>& device_indices,
+    std::vector<WirelessDeviceRelationship>& relationships,
+    std::map<std::pair<MacAddress, MacAddress>, std::size_t>& relationship_indices,
+    const WirelessRelationshipEvidence& evidence) {
+    const auto usable = [](const std::optional<MacAddress>& address) {
+        return address && !is_group_mac(*address);
+    };
+    std::map<MacAddress, std::array<bool, 4U>> roles;
+    const auto add_role = [&](const std::optional<MacAddress>& address, std::size_t role) {
+        if (usable(address)) roles[*address][role] = true;
+    };
+    add_role(evidence.bssid, 0U);
+    add_role(evidence.station, 1U);
+    add_role(evidence.transmitter, 2U);
+    add_role(evidence.receiver, 3U);
+    for (const auto& [address, observed_roles] : roles) {
+        auto [it, inserted] = device_indices.try_emplace(address, devices.size());
+        if (inserted) {
+            WirelessDeviceObservation observation;
+            observation.address = address;
+            observation.first_packet_number = evidence.packet_number;
+            observation.last_packet_number = evidence.packet_number;
+            devices.push_back(observation);
+        }
+        auto& observation = devices[it->second];
+        observation.observed_as_bssid |= observed_roles[0U];
+        observation.observed_as_station |= observed_roles[1U];
+        observation.observed_as_transmitter |= observed_roles[2U];
+        observation.observed_as_receiver |= observed_roles[3U];
+        if (observation.evidence_count != std::numeric_limits<std::uint64_t>::max())
+            ++observation.evidence_count;
+        observation.last_packet_number = evidence.packet_number;
+    }
+
+    if (!usable(evidence.station) || !usable(evidence.bssid)) return;
+    const auto key = std::pair{*evidence.station, *evidence.bssid};
+    auto [it, inserted] = relationship_indices.try_emplace(key, relationships.size());
+    if (inserted) {
+        WirelessDeviceRelationship relationship;
+        relationship.station = *evidence.station;
+        relationship.bssid = *evidence.bssid;
+        relationship.first_packet_number = evidence.packet_number;
+        relationship.last_packet_number = evidence.packet_number;
+        relationships.push_back(std::move(relationship));
+    }
+    auto& relationship = relationships[it->second];
+    relationship.last_packet_number = evidence.packet_number;
+    relationship.evidence_packet_numbers.push_back(evidence.packet_number);
+    relationship.evidence_kinds.push_back(evidence.kind);
+    relationship.evidence_sequence_numbers.push_back(evidence.sequence_number);
+    relationship.evidence_retries.push_back(evidence.retry);
+
+    std::vector<std::pair<std::optional<std::uint16_t>, std::uint64_t>> attempts;
+    relationship.state = WirelessRelationshipState::ObservedInteraction;
+    for (std::size_t index = 0U; index < relationship.evidence_kinds.size(); ++index) {
+        const auto kind = relationship.evidence_kinds[index];
+        switch (kind) {
+        case WirelessEvidenceKind::AssociationRequest:
+            if (index < relationship.evidence_packet_numbers.size()) {
+                const auto packet_number = relationship.evidence_packet_numbers[index];
+                const auto sequence = relationship.evidence_sequence_numbers[index];
+                const bool retry_of_known_attempt = relationship.evidence_retries[index] &&
+                        sequence && std::any_of(
+                            attempts.begin(), attempts.end(), [&](const auto& attempt) {
+                                constexpr std::uint64_t retry_identity_window_packets = 64U;
+                                return attempt.first == sequence &&
+                                    packet_number >= attempt.second &&
+                                    packet_number - attempt.second <= retry_identity_window_packets;
+                            });
+                if (!retry_of_known_attempt) attempts.emplace_back(sequence, packet_number);
+            }
+            relationship.state = WirelessRelationshipState::AttemptIncomplete;
+            break;
+        case WirelessEvidenceKind::AssociationResponseAccepted:
+            relationship.state = attempts.empty()
+                ? WirelessRelationshipState::ResponseWithoutAttempt
+                : (attempts.size() == 1U
+                    ? WirelessRelationshipState::AssociationAccepted
+                    : WirelessRelationshipState::ResponseAmbiguous);
+            attempts.clear();
+            break;
+        case WirelessEvidenceKind::AssociationResponseRejected:
+            relationship.state = attempts.empty()
+                ? WirelessRelationshipState::ResponseWithoutAttempt
+                : (attempts.size() == 1U
+                    ? WirelessRelationshipState::AssociationRejected
+                    : WirelessRelationshipState::ResponseAmbiguous);
+            attempts.clear();
+            break;
+        case WirelessEvidenceKind::DisassociationNotice:
+        case WirelessEvidenceKind::DeauthenticationNotice:
+            relationship.state = WirelessRelationshipState::TeardownObserved;
+            break;
+        default:
+            if (relationship.state == WirelessRelationshipState::ObservedInteraction)
+                relationship.state = WirelessRelationshipState::ObservedInteraction;
+            break;
+        }
+    }
 }
 
 void accumulate_wireless_packet(
@@ -266,6 +441,13 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
             total_wire_bytes_ += wire;
 
         packets_.push_back(std::move(record));
+        const std::size_t evidence_before = wireless_relationship_evidence_.size();
+        accumulate_relationship_evidence(wireless_relationship_evidence_, packets_.back());
+        if (wireless_relationship_evidence_.size() > evidence_before) {
+            accumulate_wireless_relationships(
+                wireless_devices_, wireless_device_indices_, wireless_relationships_,
+                wireless_relationship_indices_, wireless_relationship_evidence_.back());
+        }
         if (wireless_statistics_cache_valid_) {
             try {
                 accumulate_wireless_packet(
@@ -291,6 +473,11 @@ void AnalysisEngine::expire_idle_connections(std::uint64_t now_us) {
 void AnalysisEngine::clear() {
     packets_.clear();
     dns_messages_.clear();
+    wireless_relationship_evidence_.clear();
+    wireless_devices_.clear();
+    wireless_relationships_.clear();
+    wireless_device_indices_.clear();
+    wireless_relationship_indices_.clear();
     tcp_tracker_ = TcpConnectionTracker{};
     tcp_reassembler_ = TcpStreamReassembler{};
     wireless_statistics_cache_ = WirelessStatistics{};
@@ -309,6 +496,16 @@ const std::vector<PacketRecord>& AnalysisEngine::packets() const noexcept { retu
 const TcpConnectionTracker& AnalysisEngine::tcp_connections() const noexcept { return tcp_tracker_; }
 const TcpStreamReassembler& AnalysisEngine::tcp_streams() const noexcept { return tcp_reassembler_; }
 const std::vector<DnsObservation>& AnalysisEngine::dns_messages() const noexcept { return dns_messages_; }
+const std::vector<WirelessRelationshipEvidence>&
+AnalysisEngine::wireless_relationship_evidence() const noexcept {
+    return wireless_relationship_evidence_;
+}
+const std::vector<WirelessDeviceObservation>& AnalysisEngine::wireless_devices() const noexcept {
+    return wireless_devices_;
+}
+const std::vector<WirelessDeviceRelationship>& AnalysisEngine::wireless_relationships() const noexcept {
+    return wireless_relationships_;
+}
 
 std::vector<ApplicationStreamAnalysis> AnalysisEngine::application_streams() const {
     std::vector<ApplicationStreamAnalysis> result;

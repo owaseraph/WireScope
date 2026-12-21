@@ -105,6 +105,8 @@ The Radiotap integration interprets only channel frequency, dBm signal and the F
 
 Prioritize **wireless device and management relationships** over adding a CLI duplicate of aggregate reporting: the shared model already supports GUI statistics and future frontends. Extend role evidence carefully from supported management and data frames (AP/BSSID versus station/transmitter/receiver), surface association/probe/authentication observations with explicit confidence and incomplete states, and add deterministic capture-level relationships. Avoid presenting a complete station association or authentication state when packets are missing. Physical monitor-interface validation remains an owner/hardware check and broader Radiotap support can be selected from real driver captures.
 
+**Implementation status:** Core packet-linked observations and device/pair summaries are implemented on the current feature branch, including validated association status, probe requests/responses, data direction and teardown evidence. The GUI has a capped evidence table. This phase remains in progress until full Debug/ASan CTest, CLI regression, GUI checks and review are complete. Evidence summaries are capture-scoped; they do not claim uninterrupted or present association.
+
 ## Phase 3 — Product hardening
 
 **Status: Planned.**

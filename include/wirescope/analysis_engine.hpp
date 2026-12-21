@@ -66,6 +66,69 @@ struct WirelessStatistics {
     std::vector<WirelessBssidStatistics> bssids;
 };
 
+enum class WirelessEvidenceKind {
+    BeaconAdvertisement,
+    ProbeRequest,
+    ProbeResponse,
+    AssociationRequest,
+    AssociationResponseAccepted,
+    AssociationResponseRejected,
+    AuthenticationFrame,
+    DisassociationNotice,
+    DeauthenticationNotice,
+    DataToBssid,
+    DataFromBssid,
+};
+
+struct WirelessRelationshipEvidence {
+    std::uint64_t packet_number{};
+    std::uint64_t timestamp_us{};
+    WirelessEvidenceKind kind{WirelessEvidenceKind::BeaconAdvertisement};
+    std::optional<MacAddress> station;
+    std::optional<MacAddress> bssid;
+    std::optional<MacAddress> transmitter;
+    std::optional<MacAddress> receiver;
+    std::optional<std::vector<std::uint8_t>> ssid;
+    std::optional<std::uint16_t> status_code;
+    std::optional<std::uint16_t> reason_code;
+    std::optional<std::uint16_t> sequence_number;
+    std::optional<std::uint8_t> fragment_number;
+    bool retry{};
+};
+
+enum class WirelessRelationshipState {
+    ObservedInteraction,
+    AttemptIncomplete,
+    AssociationAccepted,
+    AssociationRejected,
+    ResponseWithoutAttempt,
+    ResponseAmbiguous,
+    TeardownObserved,
+};
+
+struct WirelessDeviceObservation {
+    MacAddress address{};
+    bool observed_as_bssid{};
+    bool observed_as_station{};
+    bool observed_as_transmitter{};
+    bool observed_as_receiver{};
+    std::uint64_t evidence_count{};
+    std::uint64_t first_packet_number{};
+    std::uint64_t last_packet_number{};
+};
+
+struct WirelessDeviceRelationship {
+    MacAddress station{};
+    MacAddress bssid{};
+    WirelessRelationshipState state{WirelessRelationshipState::ObservedInteraction};
+    std::uint64_t first_packet_number{};
+    std::uint64_t last_packet_number{};
+    std::vector<std::uint64_t> evidence_packet_numbers;
+    std::vector<WirelessEvidenceKind> evidence_kinds;
+    std::vector<std::optional<std::uint16_t>> evidence_sequence_numbers;
+    std::vector<bool> evidence_retries;
+};
+
 class AnalysisEngine {
 public:
     explicit AnalysisEngine(std::uint64_t tcp_idle_timeout_us = 300'000'000U);
@@ -89,6 +152,13 @@ public:
     // Returns a cached aggregate, updated as packets are ingested. The reference
     // remains valid until the next ingest() or clear() call.
     [[nodiscard]] const WirelessStatistics& wireless_statistics() const;
+    // Evidence is ordered by ingestion and refers to retained packet numbers.
+    [[nodiscard]] const std::vector<WirelessRelationshipEvidence>&
+    wireless_relationship_evidence() const noexcept;
+    [[nodiscard]] const std::vector<WirelessDeviceObservation>&
+    wireless_devices() const noexcept;
+    [[nodiscard]] const std::vector<WirelessDeviceRelationship>&
+    wireless_relationships() const noexcept;
 
     [[nodiscard]] std::uint64_t total_wire_bytes() const noexcept;
     [[nodiscard]] std::uint64_t protocol_packet_count(const std::string& protocol) const noexcept;
@@ -99,6 +169,12 @@ private:
     std::uint64_t total_wire_bytes_{};
     std::vector<PacketRecord> packets_;
     std::vector<DnsObservation> dns_messages_;
+    std::vector<WirelessRelationshipEvidence> wireless_relationship_evidence_;
+    std::vector<WirelessDeviceObservation> wireless_devices_;
+    std::vector<WirelessDeviceRelationship> wireless_relationships_;
+    std::map<MacAddress, std::size_t> wireless_device_indices_;
+    std::map<std::pair<MacAddress, MacAddress>, std::size_t>
+        wireless_relationship_indices_;
     TcpConnectionTracker tcp_tracker_;
     TcpStreamReassembler tcp_reassembler_;
     mutable WirelessStatistics wireless_statistics_cache_;

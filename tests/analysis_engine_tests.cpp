@@ -127,6 +127,28 @@ std::vector<std::uint8_t> make_wildcard_probe_request() {
     return frame;
 }
 
+std::vector<std::uint8_t> make_management_exchange(
+    std::uint8_t subtype, const wirescope::MacAddress& receiver,
+    const wirescope::MacAddress& transmitter, const wirescope::MacAddress& bssid,
+    std::uint16_t sequence, std::optional<std::uint16_t> status = std::nullopt,
+    bool retry = false) {
+    const std::size_t fixed_length = subtype == 0U ? 4U : (subtype == 1U ? 6U : 0U);
+    std::vector<std::uint8_t> frame{static_cast<std::uint8_t>(subtype << 4U),
+                                    static_cast<std::uint8_t>(retry ? 0x08U : 0U), 0U, 0U};
+    frame.insert(frame.end(), receiver.begin(), receiver.end());
+    frame.insert(frame.end(), transmitter.begin(), transmitter.end());
+    frame.insert(frame.end(), bssid.begin(), bssid.end());
+    const auto sequence_control = static_cast<std::uint16_t>(sequence << 4U);
+    frame.push_back(static_cast<std::uint8_t>(sequence_control));
+    frame.push_back(static_cast<std::uint8_t>(sequence_control >> 8U));
+    frame.insert(frame.end(), fixed_length, 0U);
+    if (status) {
+        frame[26U] = static_cast<std::uint8_t>(*status);
+        frame[27U] = static_cast<std::uint8_t>(*status >> 8U);
+    }
+    return frame;
+}
+
 void ingest_wireless(
     wirescope::AnalysisEngine& engine,
     std::vector<std::uint8_t> bytes,
@@ -577,6 +599,92 @@ void test_wireless_statistics_roles_metadata_and_limits() {
     assert(many_bssids.wireless_statistics().bssids.empty());
 }
 
+void test_wireless_relationship_evidence_and_lifecycle() {
+    wirescope::AnalysisEngine engine;
+    const auto ap = test_bssid(0x01U);
+    const auto station = test_bssid(0xe0U);
+    const auto other_station = test_bssid(0xe1U);
+
+    ingest_wireless(engine, make_wildcard_probe_request());
+    ingest_wireless(engine, make_management_exchange(0U, ap, station, ap, 7U, std::nullopt));
+    assert(engine.wireless_relationships().size() == 1U);
+    assert(engine.wireless_relationships().front().state ==
+           wirescope::WirelessRelationshipState::AttemptIncomplete);
+    assert(engine.wireless_relationships().front().evidence_packet_numbers ==
+           std::vector<std::uint64_t>{2U});
+
+    ingest_wireless(engine, make_management_exchange(0U, ap, station, ap, 7U, std::nullopt, true));
+    ingest_wireless(engine, make_management_exchange(1U, station, ap, ap, 8U, 0U));
+    const auto& relationship = engine.wireless_relationships().front();
+    assert(relationship.state == wirescope::WirelessRelationshipState::AssociationAccepted);
+    assert(relationship.evidence_packet_numbers == std::vector<std::uint64_t>{2U, 3U, 4U});
+    assert(engine.wireless_relationship_evidence().size() == 4U);
+    assert(engine.wireless_relationship_evidence()[3U].timestamp_us == 0U);
+
+    ingest_wireless(engine, make_management_exchange(1U, other_station, ap, ap, 9U, 1U));
+    assert(engine.wireless_relationships().size() == 2U);
+    assert(engine.wireless_relationships()[1U].state ==
+           wirescope::WirelessRelationshipState::ResponseWithoutAttempt);
+    assert(engine.wireless_relationship_evidence().back().kind ==
+           wirescope::WirelessEvidenceKind::AssociationResponseRejected);
+
+    const auto station_device = std::find_if(
+        engine.wireless_devices().begin(), engine.wireless_devices().end(),
+        [&](const auto& device) { return device.address == station; });
+    assert(station_device != engine.wireless_devices().end());
+    assert(station_device->observed_as_station);
+    assert(station_device->evidence_count > 0U);
+
+    auto malformed_response = make_management_exchange(1U, station, ap, ap, 10U, 0U);
+    malformed_response.resize(29U);
+    ingest_wireless(engine, std::move(malformed_response));
+    assert(engine.wireless_relationship_evidence().size() == 5U);
+    assert(engine.wireless_relationships().size() == 2U);
+
+    engine.clear();
+    assert(engine.wireless_relationship_evidence().empty());
+    assert(engine.wireless_devices().empty());
+    assert(engine.wireless_relationships().empty());
+
+    wirescope::AnalysisEngine ambiguous;
+    ingest_wireless(ambiguous, make_management_exchange(0U, ap, station, ap, 20U));
+    ingest_wireless(ambiguous, make_management_exchange(0U, ap, station, ap, 21U));
+    ingest_wireless(ambiguous, make_management_exchange(1U, station, ap, ap, 22U, 0U));
+    assert(ambiguous.wireless_relationships().front().state ==
+           wirescope::WirelessRelationshipState::ResponseAmbiguous);
+
+    wirescope::AnalysisEngine data_engine;
+    ingest_wireless(data_engine, make_data_frame(true, false, ap));
+    ingest_wireless(data_engine, make_data_frame(false, true, ap));
+    ingest_wireless(data_engine, make_data_frame(true, true, ap));
+    assert(data_engine.wireless_relationships().size() == 1U);
+    assert(data_engine.wireless_relationships().front().evidence_kinds ==
+           std::vector<wirescope::WirelessEvidenceKind>({
+               wirescope::WirelessEvidenceKind::DataToBssid,
+               wirescope::WirelessEvidenceKind::DataFromBssid}));
+}
+
+void test_wireless_relationship_fixture_ingestion() {
+    wirescope::AnalysisEngine engine;
+    load_capture(std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-relationships-demo.pcap", engine);
+    assert(engine.packets().size() == 7U);
+    assert(engine.wireless_relationship_evidence().size() == 7U);
+    assert(engine.wireless_relationships().size() == 2U);
+    assert(engine.wireless_relationships()[0U].state ==
+           wirescope::WirelessRelationshipState::AssociationAccepted);
+    assert(engine.wireless_relationships()[0U].evidence_packet_numbers ==
+           std::vector<std::uint64_t>{3U, 4U, 5U, 6U});
+    assert(engine.wireless_relationships()[1U].state ==
+           wirescope::WirelessRelationshipState::AttemptIncomplete);
+    assert(engine.wireless_relationship_evidence()[0U].ssid ==
+           std::vector<std::uint8_t>({'L', 'a', 'b', 0U, 0xffU}));
+    for (const auto& observation : engine.wireless_relationship_evidence()) {
+        assert(observation.packet_number >= 1U && observation.packet_number <= engine.packets().size());
+        assert(engine.packets()[static_cast<std::size_t>(observation.packet_number - 1U)].number ==
+               observation.packet_number);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -588,5 +696,7 @@ int main() {
     test_wireless_radiotap_fixture_ingestion();
     test_raw_wireless_data_reaches_network_analysis();
     test_wireless_statistics_roles_metadata_and_limits();
+    test_wireless_relationship_evidence_and_lifecycle();
+    test_wireless_relationship_fixture_ingestion();
     std::cout << "Analysis engine tests passed.\n";
 }

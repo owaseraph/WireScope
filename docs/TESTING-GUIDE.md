@@ -50,9 +50,9 @@ CMake registers nine portable CTest executables and adds `live_capture_tests` on
 | `analysis_engine_tests` | End-to-end Ethernet and wireless PCAP ingestion and display-filter checks |
 | `pcap_io_tests` | Classic PCAP link-type preservation |
 | `radiotap_tests` | Radiotap version, present bitmaps, field alignment, bounds and unsupported layouts |
-| `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements and malformed inputs |
+| `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements, selected management fixed fields and malformed inputs |
 | `live_capture_tests` | AF_PACKET metadata, structured permission/interface/socket diagnostics, Linux wireless hardware routing, truncation, stop/error handling and cleanup using syscall doubles |
-| `statistics_widget_tests` | Offscreen Statistics widget empty state, wireless BSSID display cap, full underlying aggregate, SSID byte rendering and missing metadata |
+| `statistics_widget_tests` | Offscreen Statistics widget empty state, wireless BSSID display cap, evidence table, SSID byte rendering and missing metadata |
 
 Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is no automated full GUI workflow target; the offscreen Statistics widget target covers its wireless table population. GUI interaction verification is covered by the manual checklist below.
 
@@ -79,12 +79,15 @@ Fixtures are stored in `fixtures/` and are safe synthetic examples:
 - `tls-clienthello-demo.pcap`: ClientHello with SNI and ALPN metadata.
 - `wireless-radiotap-demo.pcap`: Radiotap beacon with SSID/frequency/signal followed by a truncated Radiotap record.
 - `wireless-raw-80211-demo.pcap`: raw 802.11 beacon, unprotected data carrying LLC/SNAP IPv4/IPv6 DNS and IPv4 HTTP, and a truncated LLC/SNAP record.
+- `wireless-relationships-demo.pcap`: raw 802.11 beacon, binary SSID probe exchange, association request/retry/success and a second incomplete request.
 
-Regenerate using:
+Regenerate the standard demos and relationship fixture using:
 
 ```bash
 python tools/generate_demo_pcaps.py
 ```
+
+The existing Radiotap and raw-data wireless fixtures are maintained separately and are not overwritten by the standard generator.
 
 The original development captures `tcp-test.pcap` and `ipv6-loopback.pcap` are user-local fixtures and may not be present in a clean checkout. Never fabricate a claim that those captures were tested if they were unavailable.
 
@@ -126,6 +129,7 @@ With Qt 6 Widgets installed and `wirescope-gui` built:
 - [ ] Open HTTP/TLS details where the selected capture contains those protocols.
 - [ ] Check protocol distribution, top conversations and traffic timeline.
 - [ ] Open Statistics → Wireless on both Ethernet-only and wireless fixtures; verify parsed frame subtype counts, BSSID/SSID bytes, channel frequencies, and unavailable signal fields.
+- [ ] Open Statistics → Wireless → Device / management evidence; verify event wording, packet references, and that request-only evidence remains incomplete.
 - [ ] Apply a valid display filter, then an invalid one; invalid input must not destroy the capture.
 - [ ] Start and stop live capture on a permitted Linux interface; verify the window remains responsive.
 - [ ] Close the window during or immediately after capture; verify the worker stops safely.
@@ -141,6 +145,8 @@ The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, 
 The shared wireless-statistics tests verify multiple BSSIDs, no-DS/To-DS/From-DS/four-address data roles, PS-Poll/CF-End BSSID roles, wildcard probe requests, exact-byte SSID deduplication (including embedded NUL and hidden SSIDs), malformed management information elements, separate channel/signal availability, and signal min/mean/max across multiple samples. A malformed-only engine remains empty in the aggregate. When Qt is available, `statistics_widget_tests` constructs the real Statistics widget with the offscreen platform, checks the 20-row display cap while retaining all 25 BSSIDs in `AnalysisEngine`, and verifies hex/hidden/absent SSID and metadata cells. This validates widget population, not interactive desktop usability; the GUI fixture checklist still requires a manual session. The CLI does not expose these aggregate statistics; its wireless JSON/CSV fields remain per-packet exports.
 
 Wireless management/control and undecapsulated data records do not satisfy IP/transport filters. Valid unprotected LLC/SNAP IPv4/IPv6 data uses the existing IP, port and host filters. MAC/BSSID/SSID filters remain unimplemented. The CLI skips all wireless records when a libpcap Ethernet BPF expression is active and prints a warning.
+
+Wireless relationship tests verify management status/authentication fields, wildcard probe BSSID handling, request/retry/response lifecycle evidence, unmatched responses, malformed response exclusion, stable packet references, role observations and clear/reset behavior. The GUI separates raw evidence events from capture-scoped station/BSSID summaries; summaries do not assert present association state. Retry transmissions remain separate evidence rows.
 
 On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks successful initialization, `EACCES` and `EPERM` socket creation, `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`ESOCKTNOSUPPORT` unsupported AF_PACKET results, invalid and down interfaces, bind/configuration/receive failures, unexpected socket termination, unsupported hardware diagnostics, link metadata, distinct captured/wire lengths, stop behavior and descriptor cleanup. It also checks the shared CLI/GUI diagnostic formatter includes the executable-specific `setcap` command and returns a nonzero failure status. Frontend event wiring and CLI `/proc/self/exe` resolution remain covered by the build and manual checks rather than a dedicated GUI/CLI test target.
 
