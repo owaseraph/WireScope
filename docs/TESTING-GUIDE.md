@@ -38,7 +38,7 @@ Qt is optional. If `qt6-base` is installed, CMake should configure `wirescope-gu
 
 ## 3. Current automated test targets
 
-CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux (ten tests on Linux):
+CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux. When Qt 6 Widgets is available, it also registers an offscreen `statistics_widget_tests` target (eleven tests on Linux with Qt):
 
 | Test | Responsibility |
 |---|---|
@@ -52,8 +52,9 @@ CMake registers nine portable CTest executables and adds `live_capture_tests` on
 | `radiotap_tests` | Radiotap version, present bitmaps, field alignment, bounds and unsupported layouts |
 | `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements and malformed inputs |
 | `live_capture_tests` | AF_PACKET metadata, structured permission/interface/socket diagnostics, Linux wireless hardware routing, truncation, stop/error handling and cleanup using syscall doubles |
+| `statistics_widget_tests` | Offscreen Statistics widget empty state, wireless BSSID display cap, full underlying aggregate, SSID byte rendering and missing metadata |
 
-Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is currently no automated GUI test target. GUI verification is covered by the manual checklist below.
+Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is no automated full GUI workflow target; the offscreen Statistics widget target covers its wireless table population. GUI interaction verification is covered by the manual checklist below.
 
 Run one focused test by name:
 
@@ -124,6 +125,7 @@ With Qt 6 Widgets installed and `wirescope-gui` built:
 - [ ] Open DNS details and navigate to the packet that contained the DNS message.
 - [ ] Open HTTP/TLS details where the selected capture contains those protocols.
 - [ ] Check protocol distribution, top conversations and traffic timeline.
+- [ ] Open Statistics → Wireless on both Ethernet-only and wireless fixtures; verify parsed frame subtype counts, BSSID/SSID bytes, channel frequencies, and unavailable signal fields.
 - [ ] Apply a valid display filter, then an invalid one; invalid input must not destroy the capture.
 - [ ] Start and stop live capture on a permitted Linux interface; verify the window remains responsive.
 - [ ] Close the window during or immediately after capture; verify the worker stops safely.
@@ -135,6 +137,8 @@ Current implementation note: capture reads run in a worker thread, but packet in
 The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, Linux namespace collisions, separate captured/wire lengths and safe retention of unsupported link types. These checks are synthetic and require no capture privileges.
 
 `wireless-radiotap-demo.pcap` is a synthetic classic PCAP with LinkType 127. It contains a beacon with an SSID, channel frequency and signal-strength fields, followed by a truncated Radiotap record. `wireless-raw-80211-demo.pcap` uses LinkType 105 and includes a beacon, unprotected data frames carrying RFC 1042 LLC/SNAP IPv4/IPv6 DNS and IPv4 HTTP, and a malformed short LLC/SNAP payload. `analysis_engine_tests` reads both through the actual PCAP reader and shared analysis engine; it checks metadata retention, DNS/HTTP analysis from wireless data, and malformed-record retention.
+
+The shared wireless-statistics tests verify multiple BSSIDs, no-DS/To-DS/From-DS/four-address data roles, PS-Poll/CF-End BSSID roles, wildcard probe requests, exact-byte SSID deduplication (including embedded NUL and hidden SSIDs), malformed management information elements, separate channel/signal availability, and signal min/mean/max across multiple samples. A malformed-only engine remains empty in the aggregate. When Qt is available, `statistics_widget_tests` constructs the real Statistics widget with the offscreen platform, checks the 20-row display cap while retaining all 25 BSSIDs in `AnalysisEngine`, and verifies hex/hidden/absent SSID and metadata cells. This validates widget population, not interactive desktop usability; the GUI fixture checklist still requires a manual session. The CLI does not expose these aggregate statistics; its wireless JSON/CSV fields remain per-packet exports.
 
 Wireless management/control and undecapsulated data records do not satisfy IP/transport filters. Valid unprotected LLC/SNAP IPv4/IPv6 data uses the existing IP, port and host filters. MAC/BSSID/SSID filters remain unimplemented. The CLI skips all wireless records when a libpcap Ethernet BPF expression is active and prints a warning.
 

@@ -11,8 +11,10 @@
 #include <QLabel>
 #include <QPainter>
 #include <QPainterPath>
+#include <QStringList>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTabWidget>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -45,6 +47,77 @@ QString format_bytes(std::uint64_t bytes) {
         ++unit;
     }
     return QStringLiteral("%1 %2").arg(amount, 0, 'f', unit == 0U ? 0 : 2).arg(QString::fromLatin1(units[unit]));
+}
+
+QString frame_type_name(wirescope::Ieee80211FrameType type) {
+    switch (type) {
+    case wirescope::Ieee80211FrameType::Management: return QObject::tr("Management");
+    case wirescope::Ieee80211FrameType::Control: return QObject::tr("Control");
+    case wirescope::Ieee80211FrameType::Data: return QObject::tr("Data");
+    case wirescope::Ieee80211FrameType::Extension: return QObject::tr("Extension");
+    }
+    return QObject::tr("Unknown");
+}
+
+QString frame_subtype_name(wirescope::Ieee80211FrameType type, std::uint8_t subtype) {
+    if (type == wirescope::Ieee80211FrameType::Management) {
+        constexpr std::array<const char*, 16> names{
+            "Association request", "Association response", "Reassociation request",
+            "Reassociation response", "Probe request", "Probe response", "Timing advertisement",
+            "Reserved", "Beacon", "ATIM", "Disassociation", "Authentication",
+            "Deauthentication", "Action", "Action no ack", "Reserved"
+        };
+        return QString::fromLatin1(names[subtype & 0x0fU]);
+    }
+    if (type == wirescope::Ieee80211FrameType::Control) {
+        constexpr std::array<const char*, 16> names{
+            "Reserved", "Reserved", "Trigger", "TACK", "Beamforming report poll",
+            "VHT NDP announcement", "Control frame extension", "Control wrapper",
+            "Block ack request", "Block ack", "PS-Poll", "RTS", "CTS", "ACK",
+            "CF-End", "CF-End + CF-Ack"
+        };
+        return QString::fromLatin1(names[subtype & 0x0fU]);
+    }
+    if (type == wirescope::Ieee80211FrameType::Data) {
+        constexpr std::array<const char*, 16> names{
+            "Data", "Data + CF-Ack", "Data + CF-Poll", "Data + CF-Ack + CF-Poll",
+            "Null", "CF-Ack", "CF-Poll", "CF-Ack + CF-Poll",
+            "QoS data", "QoS data + CF-Ack", "QoS data + CF-Poll",
+            "QoS data + CF-Ack + CF-Poll", "QoS null", "Reserved",
+            "QoS CF-Poll", "QoS CF-Ack + CF-Poll"
+        };
+        return QString::fromLatin1(names[subtype & 0x0fU]);
+    }
+    return QObject::tr("Subtype %1").arg(static_cast<unsigned int>(subtype));
+}
+
+QString format_ssid(const std::vector<std::uint8_t>& ssid) {
+    if (ssid.empty()) return QObject::tr("<hidden>");
+    QString hex;
+    hex.reserve(static_cast<qsizetype>(ssid.size() * 2U));
+    constexpr char digits[] = "0123456789abcdef";
+    for (const auto byte : ssid) {
+        hex.append(QLatin1Char(digits[byte >> 4U]));
+        hex.append(QLatin1Char(digits[byte & 0x0fU]));
+    }
+    return QObject::tr("hex %1").arg(hex);
+}
+
+QString format_wireless_frequency_counts(
+    const std::map<std::uint16_t, std::uint64_t>& frequencies,
+    std::size_t display_limit = 8U) {
+    if (frequencies.empty()) return QStringLiteral("—");
+    QStringList values;
+    for (const auto& [frequency, count] : frequencies) {
+        if (static_cast<std::size_t>(values.size()) == display_limit) break;
+        values.push_back(QObject::tr("%1 MHz (%2)")
+            .arg(static_cast<unsigned int>(frequency))
+            .arg(static_cast<qulonglong>(count)));
+    }
+    if (frequencies.size() > display_limit)
+        values.push_back(QObject::tr("… %1 more").arg(
+            static_cast<qulonglong>(frequencies.size() - display_limit)));
+    return values.join(QStringLiteral(", "));
 }
 
 class MetricCard final : public QGroupBox {
@@ -145,11 +218,13 @@ StatisticsWidget::StatisticsWidget(QWidget* parent) : QWidget(parent) {
     chart_ = new TrafficChartWidget(this);
     layout->addWidget(chart_, 2);
 
-    auto* tables = new QHBoxLayout();
-    protocol_table_ = new QTableWidget(this);
+    detail_tabs_ = new QTabWidget(this);
+    auto* traffic_page = new QWidget(detail_tabs_);
+    auto* tables = new QHBoxLayout(traffic_page);
+    protocol_table_ = new QTableWidget(traffic_page);
     protocol_table_->setColumnCount(4);
     protocol_table_->setHorizontalHeaderLabels({tr("Protocol"), tr("Packets"), tr("Bytes"), tr("Share")});
-    conversation_table_ = new QTableWidget(this);
+    conversation_table_ = new QTableWidget(traffic_page);
     conversation_table_->setColumnCount(5);
     conversation_table_->setHorizontalHeaderLabels({tr("Endpoint A"), tr("Endpoint B"), tr("Packets"), tr("Bytes"), tr("State")});
     for (auto* table : {protocol_table_, conversation_table_}) {
@@ -161,7 +236,45 @@ StatisticsWidget::StatisticsWidget(QWidget* parent) : QWidget(parent) {
     }
     tables->addWidget(protocol_table_, 1);
     tables->addWidget(conversation_table_, 2);
-    layout->addLayout(tables, 2);
+    detail_tabs_->addTab(traffic_page, tr("Protocols / TCP conversations"));
+
+    auto* wireless_page = new QWidget(detail_tabs_);
+    auto* wireless_layout = new QVBoxLayout(wireless_page);
+    wireless_status_label_ = new QLabel(wireless_page);
+    wireless_status_label_->setObjectName(QStringLiteral("wirelessStatusLabel"));
+    wireless_status_label_->setWordWrap(true);
+    wireless_layout->addWidget(wireless_status_label_);
+    auto* wireless_tabs = new QTabWidget(wireless_page);
+    wireless_frame_table_ = new QTableWidget(wireless_page);
+    wireless_frame_table_->setObjectName(QStringLiteral("wirelessFrameCountTable"));
+    wireless_frame_table_->setColumnCount(3);
+    wireless_frame_table_->setHorizontalHeaderLabels({tr("Frame type"), tr("Subtype"), tr("Packets")});
+    wireless_bssid_table_ = new QTableWidget(wireless_page);
+    wireless_bssid_table_->setObjectName(QStringLiteral("wirelessBssidTable"));
+    wireless_bssid_table_->setColumnCount(5);
+    wireless_bssid_table_->setHorizontalHeaderLabels({
+        tr("BSSID"), tr("Packets"), tr("SSID bytes (hex)"), tr("Channel frequencies"),
+        tr("Signal min / avg / max")
+    });
+    for (auto* table : {wireless_frame_table_, wireless_bssid_table_}) {
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setAlternatingRowColors(true);
+        table->verticalHeader()->setVisible(false);
+        table->horizontalHeader()->setStretchLastSection(true);
+    }
+    wireless_bssid_table_->setWordWrap(false);
+    wireless_bssid_table_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    wireless_bssid_table_->setColumnWidth(0, 145);
+    wireless_bssid_table_->setColumnWidth(1, 75);
+    wireless_bssid_table_->setColumnWidth(2, 220);
+    wireless_bssid_table_->setColumnWidth(3, 250);
+    wireless_bssid_table_->setColumnWidth(4, 200);
+    wireless_tabs->addTab(wireless_frame_table_, tr("Frame subtypes"));
+    wireless_tabs->addTab(wireless_bssid_table_, tr("BSSID observations"));
+    wireless_layout->addWidget(wireless_tabs);
+    detail_tabs_->addTab(wireless_page, tr("Wireless"));
+    layout->addWidget(detail_tabs_, 2);
 }
 
 void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
@@ -254,4 +367,80 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
         }
     }
     chart_->setSamples(std::move(packets_per_bucket), std::move(bytes_per_bucket));
+
+    const auto& wireless = engine.wireless_statistics();
+    wireless_frame_table_->setRowCount(static_cast<int>(wireless.frame_counts.size()));
+    for (std::size_t index = 0U; index < wireless.frame_counts.size(); ++index) {
+        const auto& count = wireless.frame_counts[index];
+        const int row = static_cast<int>(index);
+        wireless_frame_table_->setItem(row, 0, readonly_cell(frame_type_name(count.type)));
+        wireless_frame_table_->setItem(row, 1, readonly_cell(
+            tr("%1 (%2)").arg(frame_subtype_name(count.type, count.subtype))
+                .arg(static_cast<unsigned int>(count.subtype))));
+        wireless_frame_table_->setItem(row, 2, readonly_cell(
+            QString::number(static_cast<qulonglong>(count.packets))));
+    }
+
+    constexpr std::size_t max_bssids_shown = 20U;
+    const auto by_packet_count = [](const auto* left, const auto* right) {
+        if (left->packets != right->packets) return left->packets > right->packets;
+        return left->bssid < right->bssid;
+    };
+    std::vector<const wirescope::WirelessBssidStatistics*> bssids;
+    bssids.reserve(std::min(wireless.bssids.size(), max_bssids_shown));
+    for (const auto& bssid : wireless.bssids) {
+        const auto* candidate = &bssid;
+        if (bssids.size() < max_bssids_shown) {
+            bssids.push_back(candidate);
+            std::push_heap(bssids.begin(), bssids.end(), by_packet_count);
+        } else if (by_packet_count(candidate, bssids.front())) {
+            std::pop_heap(bssids.begin(), bssids.end(), by_packet_count);
+            bssids.back() = candidate;
+            std::push_heap(bssids.begin(), bssids.end(), by_packet_count);
+        }
+    }
+    std::sort(bssids.begin(), bssids.end(), by_packet_count);
+    const std::size_t bssid_rows = bssids.size();
+    wireless_bssid_table_->setRowCount(static_cast<int>(bssid_rows));
+    for (std::size_t index = 0U; index < bssid_rows; ++index) {
+        const auto& stats = *bssids[index];
+        QStringList ssids;
+        constexpr std::size_t ssid_limit = 8U;
+        for (std::size_t ssid_index = 0U;
+             ssid_index < std::min(stats.observed_ssids.size(), ssid_limit); ++ssid_index)
+            ssids.push_back(format_ssid(stats.observed_ssids[ssid_index]));
+        if (stats.observed_ssids.size() > ssid_limit)
+            ssids.push_back(tr("… %1 more").arg(
+                static_cast<qulonglong>(stats.observed_ssids.size() - ssid_limit)));
+        const QString signal = stats.signal_samples == 0U
+            ? QStringLiteral("—")
+            : tr("%1 / %2 / %3 dBm (%4 samples)")
+                .arg(static_cast<int>(*stats.minimum_signal_dbm))
+                .arg(*stats.mean_signal_dbm, 0, 'f', 1)
+                .arg(static_cast<int>(*stats.maximum_signal_dbm))
+                .arg(static_cast<qulonglong>(stats.signal_samples));
+        const std::array<QString, 5> values{
+            QString::fromStdString(wirescope::format_mac(stats.bssid)),
+            QString::number(static_cast<qulonglong>(stats.packets)),
+            ssids.isEmpty() ? QStringLiteral("—") : ssids.join(QStringLiteral(", ")),
+            format_wireless_frequency_counts(stats.channel_frequency_counts, 8U),
+            signal
+        };
+        for (int column = 0; column < static_cast<int>(values.size()); ++column) {
+            auto* item = readonly_cell(values[static_cast<std::size_t>(column)]);
+            item->setToolTip(values[static_cast<std::size_t>(column)]);
+            wireless_bssid_table_->setItem(static_cast<int>(index), column, item);
+        }
+    }
+    if (wireless.frame_counts.empty()) {
+        wireless_status_label_->setText(tr("No successfully parsed wireless frames in this capture."));
+    } else if (wireless.bssids.empty()) {
+        wireless_status_label_->setText(tr(
+            "Wireless frame counts are available; these frame types do not define a BSSID."));
+    } else {
+        wireless_status_label_->setText(tr(
+            "Frame counts include successfully parsed 802.11 frames. BSSID totals and metadata include frames where those fields are available. Showing the %1 busiest BSSIDs of %2.")
+            .arg(static_cast<qulonglong>(bssid_rows))
+            .arg(static_cast<qulonglong>(wireless.bssids.size())));
+    }
 }

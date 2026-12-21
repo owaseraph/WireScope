@@ -105,6 +105,76 @@ struct PayloadView {
     return true;
 }
 
+[[nodiscard]] bool is_group_mac(const MacAddress& address) noexcept {
+    return (address.front() & 0x01U) != 0U;
+}
+
+void accumulate_wireless_packet(
+    WirelessStatistics& statistics,
+    std::map<std::pair<std::uint8_t, std::uint8_t>, std::size_t>& frame_indices,
+    std::map<MacAddress, std::size_t>& bssid_indices,
+    const PacketSummary& packet) {
+    if (!packet.wireless || !packet.wireless->ieee80211) return;
+    const auto& wireless = *packet.wireless;
+    const auto& frame = *wireless.ieee80211;
+    if (frame.status != Ieee80211ParseStatus::Ok) return;
+
+    const auto frame_key = std::pair{
+        static_cast<std::uint8_t>(frame.type), frame.subtype};
+    auto [frame_index, new_frame] = frame_indices.try_emplace(
+        frame_key, statistics.frame_counts.size());
+    if (new_frame) {
+        statistics.frame_counts.push_back({frame.type, frame.subtype, 1U});
+    } else {
+        auto& count = statistics.frame_counts[frame_index->second].packets;
+        if (count != std::numeric_limits<std::uint64_t>::max()) ++count;
+    }
+
+    if (!frame.bssid || is_group_mac(*frame.bssid)) return;
+    auto [bssid_index, new_bssid] = bssid_indices.try_emplace(
+        *frame.bssid, statistics.bssids.size());
+    if (new_bssid) {
+        WirelessBssidStatistics bssid_statistics;
+        bssid_statistics.bssid = *frame.bssid;
+        bssid_statistics.packets = 1U;
+        statistics.bssids.push_back(std::move(bssid_statistics));
+    } else {
+        auto& count = statistics.bssids[bssid_index->second].packets;
+        if (count != std::numeric_limits<std::uint64_t>::max()) ++count;
+    }
+
+    auto& bssid_statistics = statistics.bssids[bssid_index->second];
+    if (frame.ssid && std::find(bssid_statistics.observed_ssids.begin(),
+                                bssid_statistics.observed_ssids.end(), *frame.ssid) ==
+                          bssid_statistics.observed_ssids.end()) {
+        bssid_statistics.observed_ssids.push_back(*frame.ssid);
+    }
+    if (wireless.channel_frequency_mhz) {
+        auto& count = bssid_statistics.channel_frequency_counts[*wireless.channel_frequency_mhz];
+        if (count != std::numeric_limits<std::uint64_t>::max()) ++count;
+    }
+    if (wireless.signal_dbm &&
+        bssid_statistics.signal_samples != std::numeric_limits<std::uint64_t>::max()) {
+        const double sample = static_cast<double>(*wireless.signal_dbm);
+        if (!bssid_statistics.minimum_signal_dbm ||
+            *wireless.signal_dbm < *bssid_statistics.minimum_signal_dbm) {
+            bssid_statistics.minimum_signal_dbm = *wireless.signal_dbm;
+        }
+        if (!bssid_statistics.maximum_signal_dbm ||
+            *wireless.signal_dbm > *bssid_statistics.maximum_signal_dbm) {
+            bssid_statistics.maximum_signal_dbm = *wireless.signal_dbm;
+        }
+        const std::uint64_t next_samples = bssid_statistics.signal_samples + 1U;
+        if (bssid_statistics.mean_signal_dbm) {
+            *bssid_statistics.mean_signal_dbm +=
+                (sample - *bssid_statistics.mean_signal_dbm) / static_cast<double>(next_samples);
+        } else {
+            bssid_statistics.mean_signal_dbm = sample;
+        }
+        bssid_statistics.signal_samples = next_samples;
+    }
+}
+
 } // namespace
 
 AnalysisEngine::AnalysisEngine(std::uint64_t tcp_idle_timeout_us)
@@ -196,6 +266,18 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
             total_wire_bytes_ += wire;
 
         packets_.push_back(std::move(record));
+        if (wireless_statistics_cache_valid_) {
+            try {
+                accumulate_wireless_packet(
+                    wireless_statistics_cache_, wireless_frame_count_indices_,
+                    wireless_bssid_indices_, packets_.back().decoded);
+            } catch (...) {
+                wireless_statistics_cache_ = WirelessStatistics{};
+                wireless_frame_count_indices_.clear();
+                wireless_bssid_indices_.clear();
+                wireless_statistics_cache_valid_ = false;
+            }
+        }
         return true;
     } catch (...) {
         return false;
@@ -211,6 +293,10 @@ void AnalysisEngine::clear() {
     dns_messages_.clear();
     tcp_tracker_ = TcpConnectionTracker{};
     tcp_reassembler_ = TcpStreamReassembler{};
+    wireless_statistics_cache_ = WirelessStatistics{};
+    wireless_frame_count_indices_.clear();
+    wireless_bssid_indices_.clear();
+    wireless_statistics_cache_valid_ = false;
     next_packet_number_ = 1U;
     total_wire_bytes_ = 0U;
 }
@@ -241,6 +327,23 @@ std::vector<ApplicationStreamAnalysis> AnalysisEngine::application_streams() con
         }
     }
     return result;
+}
+
+const WirelessStatistics& AnalysisEngine::wireless_statistics() const {
+    if (!wireless_statistics_cache_valid_) {
+        WirelessStatistics statistics;
+        std::map<std::pair<std::uint8_t, std::uint8_t>, std::size_t> frame_indices;
+        std::map<MacAddress, std::size_t> bssid_indices;
+        for (const auto& packet : packets_) {
+            accumulate_wireless_packet(
+                statistics, frame_indices, bssid_indices, packet.decoded);
+        }
+        wireless_statistics_cache_ = std::move(statistics);
+        wireless_frame_count_indices_ = std::move(frame_indices);
+        wireless_bssid_indices_ = std::move(bssid_indices);
+        wireless_statistics_cache_valid_ = true;
+    }
+    return wireless_statistics_cache_;
 }
 
 std::uint64_t AnalysisEngine::total_wire_bytes() const noexcept { return total_wire_bytes_; }

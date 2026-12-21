@@ -152,6 +152,12 @@ Ieee80211Frame parse_ieee80211_frame(std::span<const std::uint8_t> bytes) {
             frame.address2 = read_address(bytes, 10U);
             frame.transmitter = frame.address2;
         }
+        if (frame.subtype == 10U) { // PS-Poll: Address 1 is the BSSID.
+            frame.bssid = frame.address1;
+        } else if (frame.subtype == 14U || frame.subtype == 15U) {
+            // CF-End variants: Address 2 identifies the BSSID.
+            frame.bssid = frame.address2;
+        }
         frame.header_length = header_length;
         frame.status = Ieee80211ParseStatus::Ok;
         return frame;

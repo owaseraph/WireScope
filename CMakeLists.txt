@@ -159,4 +159,20 @@ if(WIRESCOPE_BUILD_TESTS)
     target_compile_options(live_capture_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
     add_test(NAME live_capture_tests COMMAND live_capture_tests)
   endif()
+
+  if(TARGET wirescope-gui)
+    add_executable(statistics_widget_tests
+      tests/statistics_widget_tests.cpp
+      gui/statistics_widget.cpp
+      gui/statistics_widget.hpp
+    )
+    target_include_directories(statistics_widget_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/gui)
+    target_link_libraries(statistics_widget_tests PRIVATE WireScope::Analysis Qt6::Widgets)
+    wirescope_target(statistics_widget_tests)
+    target_compile_options(statistics_widget_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    add_test(NAME statistics_widget_tests COMMAND statistics_widget_tests)
+    set_tests_properties(statistics_widget_tests PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    )
+  endif()
 endif()
