@@ -11,6 +11,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <string>
 #include <map>
 #include <optional>
 #include <span>
@@ -64,6 +66,43 @@ struct WirelessBssidStatistics {
 struct WirelessStatistics {
     std::vector<WirelessFrameCount> frame_counts;
     std::vector<WirelessBssidStatistics> bssids;
+};
+
+// History limits are independent from lifetime counters and accumulated summary
+// statistics. A packet larger than the byte budget is analyzed but not retained.
+struct AnalysisRetentionPolicy {
+    std::size_t max_packet_records{100'000U};
+    std::size_t max_captured_packet_bytes{128U * 1024U * 1024U};
+    std::size_t max_dns_observations{10'000U};
+    std::size_t max_dns_observation_bytes{16U * 1024U * 1024U};
+    std::size_t max_wireless_evidence{20'000U};
+    std::size_t max_wireless_devices{20'000U};
+    std::size_t max_wireless_relationships{20'000U};
+    std::size_t max_wireless_bssids{20'000U};
+    std::size_t max_ssids_per_bssid{16U};
+    std::size_t max_channel_frequencies_per_bssid{16U};
+    std::size_t max_tcp_connections{10'000U};
+    std::size_t max_active_tcp_connections{2'000U};
+    std::size_t max_tcp_streams{2'000U};
+    std::size_t max_tcp_stream_payload_bytes{64U * 1024U * 1024U};
+};
+
+struct AnalysisCounters {
+    std::uint64_t packets_analyzed{};
+    std::uint64_t wire_bytes_analyzed{};
+    std::uint64_t packet_records_evicted{};
+    std::uint64_t captured_bytes_evicted{};
+    std::uint64_t packet_records_not_retained{};
+    std::uint64_t dns_observations_evicted{};
+    std::uint64_t wireless_evidence_evicted{};
+    std::uint64_t wireless_devices_not_tracked{};
+    std::uint64_t wireless_relationships_not_tracked{};
+    std::uint64_t wireless_bssids_not_tracked{};
+    std::uint64_t wireless_ssids_not_tracked{};
+    std::uint64_t wireless_channel_frequencies_not_tracked{};
+    std::uint64_t tcp_connection_flows_not_tracked{};
+    std::optional<std::uint64_t> first_packet_timestamp_us;
+    std::optional<std::uint64_t> last_packet_timestamp_us;
 };
 
 enum class WirelessEvidenceKind {
@@ -127,11 +166,16 @@ struct WirelessDeviceRelationship {
     std::vector<WirelessEvidenceKind> evidence_kinds;
     std::vector<std::optional<std::uint16_t>> evidence_sequence_numbers;
     std::vector<bool> evidence_retries;
+    std::uint64_t observed_evidence_count{};
+    std::uint64_t pending_attempt_count{};
+    std::optional<std::uint16_t> most_recent_attempt_sequence;
+    std::uint64_t most_recent_attempt_packet{};
 };
 
 class AnalysisEngine {
 public:
-    explicit AnalysisEngine(std::uint64_t tcp_idle_timeout_us = 300'000'000U);
+    explicit AnalysisEngine(std::uint64_t tcp_idle_timeout_us = 300'000'000U,
+                            AnalysisRetentionPolicy retention = {});
 
     // Consumes one captured packet and updates supported analysis state.
     // Unsupported link types are retained with an explicit decoder error.
@@ -140,20 +184,21 @@ public:
     // decoder error instead of failing ingestion.
     [[nodiscard]] bool ingest(CapturedPacket packet);
 
-    void expire_idle_connections(std::uint64_t now_us);
+    [[nodiscard]] std::size_t expire_idle_connections(std::uint64_t now_us);
     void clear();
     void set_tcp_idle_timeout(std::uint64_t timeout_us) noexcept;
 
-    [[nodiscard]] const std::vector<PacketRecord>& packets() const noexcept;
+    [[nodiscard]] const std::deque<PacketRecord>& packets() const noexcept;
+    [[nodiscard]] const PacketRecord* packet_by_number(std::uint64_t number) const noexcept;
     [[nodiscard]] const TcpConnectionTracker& tcp_connections() const noexcept;
     [[nodiscard]] const TcpStreamReassembler& tcp_streams() const noexcept;
-    [[nodiscard]] const std::vector<DnsObservation>& dns_messages() const noexcept;
+    [[nodiscard]] const std::deque<DnsObservation>& dns_messages() const noexcept;
     [[nodiscard]] std::vector<ApplicationStreamAnalysis> application_streams() const;
     // Returns a cached aggregate, updated as packets are ingested. The reference
     // remains valid until the next ingest() or clear() call.
     [[nodiscard]] const WirelessStatistics& wireless_statistics() const;
     // Evidence is ordered by ingestion and refers to retained packet numbers.
-    [[nodiscard]] const std::vector<WirelessRelationshipEvidence>&
+    [[nodiscard]] const std::deque<WirelessRelationshipEvidence>&
     wireless_relationship_evidence() const noexcept;
     [[nodiscard]] const std::vector<WirelessDeviceObservation>&
     wireless_devices() const noexcept;
@@ -161,15 +206,28 @@ public:
     wireless_relationships() const noexcept;
 
     [[nodiscard]] std::uint64_t total_wire_bytes() const noexcept;
+    [[nodiscard]] const AnalysisCounters& counters() const noexcept;
+    [[nodiscard]] const AnalysisRetentionPolicy& retention_policy() const noexcept;
+    [[nodiscard]] std::size_t retained_packet_bytes() const noexcept;
+    [[nodiscard]] std::uint64_t next_packet_number() const noexcept;
     [[nodiscard]] std::uint64_t protocol_packet_count(const std::string& protocol) const noexcept;
+    [[nodiscard]] const std::map<std::string, std::uint64_t>&
+    lifetime_protocol_packet_counts() const noexcept;
+    [[nodiscard]] const std::map<std::string, std::uint64_t>&
+    lifetime_protocol_wire_bytes() const noexcept;
 
 private:
     std::uint64_t tcp_idle_timeout_us_;
+    AnalysisRetentionPolicy retention_;
+    AnalysisCounters counters_;
     std::uint64_t next_packet_number_{1U};
     std::uint64_t total_wire_bytes_{};
-    std::vector<PacketRecord> packets_;
-    std::vector<DnsObservation> dns_messages_;
-    std::vector<WirelessRelationshipEvidence> wireless_relationship_evidence_;
+    std::size_t retained_packet_bytes_{};
+    std::deque<PacketRecord> packets_;
+    std::deque<DnsObservation> dns_messages_;
+    std::deque<std::size_t> dns_observation_estimated_bytes_;
+    std::size_t dns_retained_estimated_bytes_{};
+    std::deque<WirelessRelationshipEvidence> wireless_relationship_evidence_;
     std::vector<WirelessDeviceObservation> wireless_devices_;
     std::vector<WirelessDeviceRelationship> wireless_relationships_;
     std::map<MacAddress, std::size_t> wireless_device_indices_;
@@ -182,6 +240,8 @@ private:
     mutable std::map<std::pair<std::uint8_t, std::uint8_t>, std::size_t>
         wireless_frame_count_indices_;
     mutable std::map<MacAddress, std::size_t> wireless_bssid_indices_;
+    std::map<std::string, std::uint64_t> lifetime_protocol_packet_counts_;
+    std::map<std::string, std::uint64_t> lifetime_protocol_wire_bytes_;
 };
 
 // Display-filter subset also used by the GUI. Terms are ANDed, as in the

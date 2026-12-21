@@ -1,4 +1,5 @@
 #include "capture_worker.hpp"
+#include "bounded_capture_queue.hpp"
 
 #include "wirescope/pcap_io.hpp"
 
@@ -7,8 +8,10 @@
 
 #include <utility>
 
-CaptureWorker::CaptureWorker(Mode mode, std::string source, bool promiscuous, QObject* parent)
-    : QThread(parent), mode_(mode), source_(std::move(source)), promiscuous_(promiscuous) {}
+CaptureWorker::CaptureWorker(Mode mode, std::string source, bool promiscuous,
+                             std::shared_ptr<BoundedCaptureQueue> queue, QObject* parent)
+    : QThread(parent), mode_(mode), source_(std::move(source)), promiscuous_(promiscuous),
+      queue_(std::move(queue)) {}
 
 void CaptureWorker::requestStop() noexcept {
     stop_requested_.store(true, std::memory_order_relaxed);
@@ -19,18 +22,8 @@ void CaptureWorker::run() {
     wirescope::CaptureDiagnostic diagnostic;
     const auto handler = [this](const wirescope::CapturedPacket& packet) {
         if (stop_requested_.load(std::memory_order_relaxed)) return false;
-        const auto size = static_cast<qsizetype>(packet.bytes.size());
-        const QByteArray bytes(
-            reinterpret_cast<const char*>(packet.bytes.data()),
-            size
-        );
-        emit packetCaptured(bytes, static_cast<quint64>(packet.timestamp_us),
-                            static_cast<quint32>(packet.wire_length),
-                            std::holds_alternative<wirescope::PcapLinkType>(packet.link_type.framing)
-                                ? std::get<wirescope::PcapLinkType>(packet.link_type.framing).value
-                                : std::get<wirescope::LinuxHardwareType>(packet.link_type.framing).value,
-                            static_cast<quint8>(std::holds_alternative<wirescope::PcapLinkType>(packet.link_type.framing)
-                                ? 0U : 1U), packet.link_type.linux_protocol.value);
+        const bool accepted = queue_->push(packet, mode_ == Mode::OfflineFile);
+        if (!accepted && mode_ == Mode::OfflineFile && queue_->closed()) return false;
         return !stop_requested_.load(std::memory_order_relaxed);
     };
 
@@ -44,6 +37,7 @@ void CaptureWorker::run() {
             diagnostic
         );
     }
+    queue_->close();
 
     if (mode_ == Mode::OfflineFile) {
         emit captureCompleted(success ? QString{} : QString::fromStdString(error), !success);

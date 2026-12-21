@@ -4,8 +4,6 @@
 
 #include <QWidget>
 
-#include <cstddef>
-
 class QLabel;
 class QTableWidget;
 class QTabWidget;
@@ -28,8 +26,8 @@ private:
     QTableWidget* wireless_bssid_table_{};
     QTableWidget* wireless_relationship_table_{};
     QTableWidget* wireless_pair_table_{};
-    std::size_t wireless_relationship_rows_rendered_{};
     QLabel* wireless_status_label_{};
+    QLabel* history_status_label_{};
     QTabWidget* detail_tabs_{};
     TrafficChartWidget* chart_{};
 };

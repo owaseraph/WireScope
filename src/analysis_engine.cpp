@@ -111,7 +111,7 @@ struct PayloadView {
 }
 
 void accumulate_relationship_evidence(
-    std::vector<WirelessRelationshipEvidence>& evidence,
+    std::deque<WirelessRelationshipEvidence>& evidence,
     const PacketRecord& packet) {
     if (!packet.decoded.wireless || !packet.decoded.wireless->ieee80211) return;
     const auto& frame = *packet.decoded.wireless->ieee80211;
@@ -186,7 +186,9 @@ void accumulate_wireless_relationships(
     std::map<MacAddress, std::size_t>& device_indices,
     std::vector<WirelessDeviceRelationship>& relationships,
     std::map<std::pair<MacAddress, MacAddress>, std::size_t>& relationship_indices,
-    const WirelessRelationshipEvidence& evidence) {
+    const WirelessRelationshipEvidence& evidence,
+    const AnalysisRetentionPolicy& retention,
+    AnalysisCounters& counters) {
     const auto usable = [](const std::optional<MacAddress>& address) {
         return address && !is_group_mac(*address);
     };
@@ -201,6 +203,13 @@ void accumulate_wireless_relationships(
     for (const auto& [address, observed_roles] : roles) {
         auto [it, inserted] = device_indices.try_emplace(address, devices.size());
         if (inserted) {
+            if (devices.size() >= retention.max_wireless_devices) {
+                device_indices.erase(it);
+                if (counters.wireless_devices_not_tracked !=
+                    std::numeric_limits<std::uint64_t>::max())
+                    ++counters.wireless_devices_not_tracked;
+                continue;
+            }
             WirelessDeviceObservation observation;
             observation.address = address;
             observation.first_packet_number = evidence.packet_number;
@@ -221,6 +230,13 @@ void accumulate_wireless_relationships(
     const auto key = std::pair{*evidence.station, *evidence.bssid};
     auto [it, inserted] = relationship_indices.try_emplace(key, relationships.size());
     if (inserted) {
+        if (relationships.size() >= retention.max_wireless_relationships) {
+            relationship_indices.erase(it);
+            if (counters.wireless_relationships_not_tracked !=
+                std::numeric_limits<std::uint64_t>::max())
+                ++counters.wireless_relationships_not_tracked;
+            return;
+        }
         WirelessDeviceRelationship relationship;
         relationship.station = *evidence.station;
         relationship.bssid = *evidence.bssid;
@@ -234,53 +250,54 @@ void accumulate_wireless_relationships(
     relationship.evidence_kinds.push_back(evidence.kind);
     relationship.evidence_sequence_numbers.push_back(evidence.sequence_number);
     relationship.evidence_retries.push_back(evidence.retry);
+    if (relationship.observed_evidence_count != std::numeric_limits<std::uint64_t>::max())
+        ++relationship.observed_evidence_count;
+    constexpr std::size_t per_relationship_history_limit = 128U;
+    if (relationship.evidence_packet_numbers.size() > per_relationship_history_limit) {
+        relationship.evidence_packet_numbers.erase(relationship.evidence_packet_numbers.begin());
+        relationship.evidence_kinds.erase(relationship.evidence_kinds.begin());
+        relationship.evidence_sequence_numbers.erase(relationship.evidence_sequence_numbers.begin());
+        relationship.evidence_retries.erase(relationship.evidence_retries.begin());
+    }
 
-    std::vector<std::pair<std::optional<std::uint16_t>, std::uint64_t>> attempts;
-    relationship.state = WirelessRelationshipState::ObservedInteraction;
-    for (std::size_t index = 0U; index < relationship.evidence_kinds.size(); ++index) {
-        const auto kind = relationship.evidence_kinds[index];
-        switch (kind) {
-        case WirelessEvidenceKind::AssociationRequest:
-            if (index < relationship.evidence_packet_numbers.size()) {
-                const auto packet_number = relationship.evidence_packet_numbers[index];
-                const auto sequence = relationship.evidence_sequence_numbers[index];
-                const bool retry_of_known_attempt = relationship.evidence_retries[index] &&
-                        sequence && std::any_of(
-                            attempts.begin(), attempts.end(), [&](const auto& attempt) {
-                                constexpr std::uint64_t retry_identity_window_packets = 64U;
-                                return attempt.first == sequence &&
-                                    packet_number >= attempt.second &&
-                                    packet_number - attempt.second <= retry_identity_window_packets;
-                            });
-                if (!retry_of_known_attempt) attempts.emplace_back(sequence, packet_number);
-            }
-            relationship.state = WirelessRelationshipState::AttemptIncomplete;
-            break;
-        case WirelessEvidenceKind::AssociationResponseAccepted:
-            relationship.state = attempts.empty()
-                ? WirelessRelationshipState::ResponseWithoutAttempt
-                : (attempts.size() == 1U
-                    ? WirelessRelationshipState::AssociationAccepted
-                    : WirelessRelationshipState::ResponseAmbiguous);
-            attempts.clear();
-            break;
-        case WirelessEvidenceKind::AssociationResponseRejected:
-            relationship.state = attempts.empty()
-                ? WirelessRelationshipState::ResponseWithoutAttempt
-                : (attempts.size() == 1U
-                    ? WirelessRelationshipState::AssociationRejected
-                    : WirelessRelationshipState::ResponseAmbiguous);
-            attempts.clear();
-            break;
-        case WirelessEvidenceKind::DisassociationNotice:
-        case WirelessEvidenceKind::DeauthenticationNotice:
-            relationship.state = WirelessRelationshipState::TeardownObserved;
-            break;
-        default:
-            if (relationship.state == WirelessRelationshipState::ObservedInteraction)
-                relationship.state = WirelessRelationshipState::ObservedInteraction;
-            break;
+    switch (evidence.kind) {
+    case WirelessEvidenceKind::AssociationRequest: {
+        constexpr std::uint64_t retry_identity_window_packets = 64U;
+        const bool retry_of_known_attempt = evidence.retry && evidence.sequence_number &&
+            relationship.most_recent_attempt_sequence == evidence.sequence_number &&
+            evidence.packet_number >= relationship.most_recent_attempt_packet &&
+            evidence.packet_number - relationship.most_recent_attempt_packet <=
+                retry_identity_window_packets;
+        if (!retry_of_known_attempt) {
+            if (relationship.pending_attempt_count != std::numeric_limits<std::uint64_t>::max())
+                ++relationship.pending_attempt_count;
+            relationship.most_recent_attempt_sequence = evidence.sequence_number;
+            relationship.most_recent_attempt_packet = evidence.packet_number;
         }
+        relationship.state = WirelessRelationshipState::AttemptIncomplete;
+        break;
+    }
+    case WirelessEvidenceKind::AssociationResponseAccepted:
+    case WirelessEvidenceKind::AssociationResponseRejected:
+        relationship.state = relationship.pending_attempt_count == 0U
+            ? WirelessRelationshipState::ResponseWithoutAttempt
+            : (relationship.pending_attempt_count == 1U
+                ? (evidence.kind == WirelessEvidenceKind::AssociationResponseAccepted
+                    ? WirelessRelationshipState::AssociationAccepted
+                    : WirelessRelationshipState::AssociationRejected)
+                : WirelessRelationshipState::ResponseAmbiguous);
+        relationship.pending_attempt_count = 0U;
+        relationship.most_recent_attempt_sequence.reset();
+        relationship.most_recent_attempt_packet = 0U;
+        break;
+    case WirelessEvidenceKind::DisassociationNotice:
+    case WirelessEvidenceKind::DeauthenticationNotice:
+        relationship.state = WirelessRelationshipState::TeardownObserved;
+        break;
+    default:
+        if (relationship.observed_evidence_count == 1U)
+            relationship.state = WirelessRelationshipState::ObservedInteraction;
+        break;
     }
 }
 
@@ -288,7 +305,9 @@ void accumulate_wireless_packet(
     WirelessStatistics& statistics,
     std::map<std::pair<std::uint8_t, std::uint8_t>, std::size_t>& frame_indices,
     std::map<MacAddress, std::size_t>& bssid_indices,
-    const PacketSummary& packet) {
+    const PacketSummary& packet,
+    const AnalysisRetentionPolicy& retention,
+    AnalysisCounters& counters) {
     if (!packet.wireless || !packet.wireless->ieee80211) return;
     const auto& wireless = *packet.wireless;
     const auto& frame = *wireless.ieee80211;
@@ -306,6 +325,11 @@ void accumulate_wireless_packet(
     }
 
     if (!frame.bssid || is_group_mac(*frame.bssid)) return;
+    if (!bssid_indices.contains(*frame.bssid) &&
+        statistics.bssids.size() >= retention.max_wireless_bssids) {
+        ++counters.wireless_bssids_not_tracked;
+        return;
+    }
     auto [bssid_index, new_bssid] = bssid_indices.try_emplace(
         *frame.bssid, statistics.bssids.size());
     if (new_bssid) {
@@ -321,12 +345,28 @@ void accumulate_wireless_packet(
     auto& bssid_statistics = statistics.bssids[bssid_index->second];
     if (frame.ssid && std::find(bssid_statistics.observed_ssids.begin(),
                                 bssid_statistics.observed_ssids.end(), *frame.ssid) ==
-                          bssid_statistics.observed_ssids.end()) {
+                          bssid_statistics.observed_ssids.end() &&
+        bssid_statistics.observed_ssids.size() < retention.max_ssids_per_bssid) {
         bssid_statistics.observed_ssids.push_back(*frame.ssid);
+    } else if (frame.ssid &&
+               std::find(bssid_statistics.observed_ssids.begin(),
+                         bssid_statistics.observed_ssids.end(), *frame.ssid) ==
+                   bssid_statistics.observed_ssids.end() &&
+               counters.wireless_ssids_not_tracked !=
+                   std::numeric_limits<std::uint64_t>::max()) {
+        ++counters.wireless_ssids_not_tracked;
     }
     if (wireless.channel_frequency_mhz) {
-        auto& count = bssid_statistics.channel_frequency_counts[*wireless.channel_frequency_mhz];
-        if (count != std::numeric_limits<std::uint64_t>::max()) ++count;
+        const bool already_tracked = bssid_statistics.channel_frequency_counts.contains(
+            *wireless.channel_frequency_mhz);
+        if (already_tracked || bssid_statistics.channel_frequency_counts.size() <
+                                   retention.max_channel_frequencies_per_bssid) {
+            auto& count = bssid_statistics.channel_frequency_counts[*wireless.channel_frequency_mhz];
+            if (count != std::numeric_limits<std::uint64_t>::max()) ++count;
+        } else if (counters.wireless_channel_frequencies_not_tracked !=
+                   std::numeric_limits<std::uint64_t>::max()) {
+            ++counters.wireless_channel_frequencies_not_tracked;
+        }
     }
     if (wireless.signal_dbm &&
         bssid_statistics.signal_samples != std::numeric_limits<std::uint64_t>::max()) {
@@ -352,8 +392,15 @@ void accumulate_wireless_packet(
 
 } // namespace
 
-AnalysisEngine::AnalysisEngine(std::uint64_t tcp_idle_timeout_us)
-    : tcp_idle_timeout_us_(tcp_idle_timeout_us) {}
+AnalysisEngine::AnalysisEngine(std::uint64_t tcp_idle_timeout_us,
+                               AnalysisRetentionPolicy retention)
+    : tcp_idle_timeout_us_(tcp_idle_timeout_us), retention_(retention),
+      wireless_statistics_cache_valid_(true) {
+    tcp_tracker_.set_history_limits(retention_.max_tcp_connections,
+                                    retention_.max_active_tcp_connections);
+    tcp_reassembler_.set_history_limits(retention_.max_tcp_streams,
+                                        retention_.max_tcp_stream_payload_bytes);
+}
 
 bool AnalysisEngine::ingest(CapturedPacket packet) {
     try {
@@ -362,6 +409,7 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
         record.decoded = decode_packet(packet.link_type, packet.bytes, packet.wire_length);
         record.captured = std::move(packet);
         record.protocol = packet_protocol_name(record.decoded);
+        const std::string protocol = record.protocol;
         record.info = packet_info_string(record.decoded);
 
         if (record.decoded.ipv4) {
@@ -373,8 +421,14 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
         }
 
         const std::uint64_t timestamp = record.captured.timestamp_us;
+        const std::uint64_t tcp_rejected_before = tcp_tracker_.active_limit_rejected_count();
         tcp_tracker_.observe(record.decoded, timestamp);
+        const std::uint64_t tcp_rejected_after = tcp_tracker_.active_limit_rejected_count();
+        if (tcp_rejected_after > tcp_rejected_before &&
+            counters_.tcp_connection_flows_not_tracked != std::numeric_limits<std::uint64_t>::max())
+            ++counters_.tcp_connection_flows_not_tracked;
         static_cast<void>(tcp_tracker_.expire_idle(timestamp, tcp_idle_timeout_us_));
+        static_cast<void>(tcp_reassembler_.expire_idle(timestamp, tcp_idle_timeout_us_));
 
         const auto tcp_payload = extract_payload(record.decoded, record.captured.bytes, true);
         if (tcp_payload) {
@@ -403,7 +457,45 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
                 if (udp->source_port == 53U || udp->destination_port == 53U ||
                     udp->source_port == 5353U || udp->destination_port == 5353U) {
                     const DnsResult dns = parse_dns(udp_payload->bytes);
-                    if (dns) dns_messages_.push_back({record.number, udp_payload->source, udp_payload->destination, *dns.message});
+                    if (dns) {
+                        std::size_t estimated_bytes = sizeof(DnsObservation);
+                        const auto add_size = [&estimated_bytes](std::size_t value) {
+                            estimated_bytes = value > std::numeric_limits<std::size_t>::max() -
+                                                          estimated_bytes
+                                ? std::numeric_limits<std::size_t>::max()
+                                : estimated_bytes + value;
+                        };
+                        const auto estimate_records = [&add_size](const auto& records) {
+                            for (const auto& item : records) {
+                                add_size(item.name.size());
+                                add_size(item.value.size());
+                            }
+                        };
+                        for (const auto& question : dns.message->questions) {
+                            add_size(sizeof(DnsQuestion));
+                            add_size(question.name.size());
+                        }
+                        estimate_records(dns.message->answers);
+                        estimate_records(dns.message->authorities);
+                        estimate_records(dns.message->additional);
+                        dns_messages_.push_back({record.number, udp_payload->source,
+                                                 udp_payload->destination, *dns.message});
+                        dns_observation_estimated_bytes_.push_back(estimated_bytes);
+                        dns_retained_estimated_bytes_ = estimated_bytes >
+                            std::numeric_limits<std::size_t>::max() - dns_retained_estimated_bytes_
+                            ? std::numeric_limits<std::size_t>::max()
+                            : dns_retained_estimated_bytes_ + estimated_bytes;
+                        while (dns_messages_.size() > retention_.max_dns_observations ||
+                               dns_retained_estimated_bytes_ > retention_.max_dns_observation_bytes) {
+                            dns_messages_.pop_front();
+                            dns_retained_estimated_bytes_ -= std::min(
+                                dns_retained_estimated_bytes_, dns_observation_estimated_bytes_.front());
+                            dns_observation_estimated_bytes_.pop_front();
+                            if (counters_.dns_observations_evicted !=
+                                std::numeric_limits<std::uint64_t>::max())
+                                ++counters_.dns_observations_evicted;
+                        }
+                    }
                 }
             }
         }
@@ -435,24 +527,31 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
         }
 
         const std::uint64_t wire = record.captured.wire_length;
+        const std::size_t captured_bytes = record.captured.bytes.size();
         if (wire > std::numeric_limits<std::uint64_t>::max() - total_wire_bytes_)
             total_wire_bytes_ = std::numeric_limits<std::uint64_t>::max();
         else
             total_wire_bytes_ += wire;
 
-        packets_.push_back(std::move(record));
         const std::size_t evidence_before = wireless_relationship_evidence_.size();
-        accumulate_relationship_evidence(wireless_relationship_evidence_, packets_.back());
+        accumulate_relationship_evidence(wireless_relationship_evidence_, record);
         if (wireless_relationship_evidence_.size() > evidence_before) {
             accumulate_wireless_relationships(
                 wireless_devices_, wireless_device_indices_, wireless_relationships_,
-                wireless_relationship_indices_, wireless_relationship_evidence_.back());
+                wireless_relationship_indices_, wireless_relationship_evidence_.back(),
+                retention_, counters_);
+        }
+        while (wireless_relationship_evidence_.size() > retention_.max_wireless_evidence) {
+            wireless_relationship_evidence_.pop_front();
+            if (counters_.wireless_evidence_evicted !=
+                std::numeric_limits<std::uint64_t>::max())
+                ++counters_.wireless_evidence_evicted;
         }
         if (wireless_statistics_cache_valid_) {
             try {
                 accumulate_wireless_packet(
                     wireless_statistics_cache_, wireless_frame_count_indices_,
-                    wireless_bssid_indices_, packets_.back().decoded);
+                    wireless_bssid_indices_, record.decoded, retention_, counters_);
             } catch (...) {
                 wireless_statistics_cache_ = WirelessStatistics{};
                 wireless_frame_count_indices_.clear();
@@ -460,30 +559,81 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
                 wireless_statistics_cache_valid_ = false;
             }
         }
+        if (wire > std::numeric_limits<std::uint64_t>::max() - counters_.wire_bytes_analyzed)
+            counters_.wire_bytes_analyzed = std::numeric_limits<std::uint64_t>::max();
+        else
+            counters_.wire_bytes_analyzed += wire;
+        auto& protocol_count = lifetime_protocol_packet_counts_[protocol];
+        if (protocol_count != std::numeric_limits<std::uint64_t>::max()) ++protocol_count;
+        auto& protocol_bytes = lifetime_protocol_wire_bytes_[protocol];
+        protocol_bytes = wire > std::numeric_limits<std::uint64_t>::max() - protocol_bytes
+            ? std::numeric_limits<std::uint64_t>::max() : protocol_bytes + wire;
+        if (counters_.packets_analyzed != std::numeric_limits<std::uint64_t>::max())
+            ++counters_.packets_analyzed;
+        if (!counters_.first_packet_timestamp_us ||
+            timestamp < *counters_.first_packet_timestamp_us)
+            counters_.first_packet_timestamp_us = timestamp;
+        if (!counters_.last_packet_timestamp_us || timestamp > *counters_.last_packet_timestamp_us)
+            counters_.last_packet_timestamp_us = timestamp;
+
+        if (captured_bytes > retention_.max_captured_packet_bytes ||
+            retention_.max_packet_records == 0U) {
+            if (counters_.packet_records_not_retained != std::numeric_limits<std::uint64_t>::max())
+                ++counters_.packet_records_not_retained;
+        } else {
+            while (!packets_.empty() &&
+                   (packets_.size() >= retention_.max_packet_records ||
+                    captured_bytes > retention_.max_captured_packet_bytes - retained_packet_bytes_)) {
+            const auto removed_bytes = packets_.front().captured.bytes.size();
+            retained_packet_bytes_ -= std::min(retained_packet_bytes_, removed_bytes);
+            if (counters_.packet_records_evicted != std::numeric_limits<std::uint64_t>::max())
+                ++counters_.packet_records_evicted;
+            if (removed_bytes > std::numeric_limits<std::uint64_t>::max() -
+                                    counters_.captured_bytes_evicted)
+                counters_.captured_bytes_evicted = std::numeric_limits<std::uint64_t>::max();
+            else
+                counters_.captured_bytes_evicted += static_cast<std::uint64_t>(removed_bytes);
+            packets_.pop_front();
+            }
+            packets_.push_back(std::move(record));
+            retained_packet_bytes_ += captured_bytes;
+        }
         return true;
     } catch (...) {
         return false;
     }
 }
 
-void AnalysisEngine::expire_idle_connections(std::uint64_t now_us) {
-    static_cast<void>(tcp_tracker_.expire_idle(now_us, tcp_idle_timeout_us_));
+std::size_t AnalysisEngine::expire_idle_connections(std::uint64_t now_us) {
+    const std::size_t connections = tcp_tracker_.expire_idle(now_us, tcp_idle_timeout_us_);
+    const std::size_t streams = tcp_reassembler_.expire_idle(now_us, tcp_idle_timeout_us_);
+    return connections + streams;
 }
 
 void AnalysisEngine::clear() {
     packets_.clear();
     dns_messages_.clear();
+    dns_observation_estimated_bytes_.clear();
+    dns_retained_estimated_bytes_ = 0U;
     wireless_relationship_evidence_.clear();
     wireless_devices_.clear();
     wireless_relationships_.clear();
     wireless_device_indices_.clear();
     wireless_relationship_indices_.clear();
+    counters_ = AnalysisCounters{};
+    retained_packet_bytes_ = 0U;
+    lifetime_protocol_packet_counts_.clear();
+    lifetime_protocol_wire_bytes_.clear();
     tcp_tracker_ = TcpConnectionTracker{};
     tcp_reassembler_ = TcpStreamReassembler{};
+    tcp_tracker_.set_history_limits(retention_.max_tcp_connections,
+                                    retention_.max_active_tcp_connections);
+    tcp_reassembler_.set_history_limits(retention_.max_tcp_streams,
+                                        retention_.max_tcp_stream_payload_bytes);
     wireless_statistics_cache_ = WirelessStatistics{};
     wireless_frame_count_indices_.clear();
     wireless_bssid_indices_.clear();
-    wireless_statistics_cache_valid_ = false;
+    wireless_statistics_cache_valid_ = true;
     next_packet_number_ = 1U;
     total_wire_bytes_ = 0U;
 }
@@ -492,11 +642,16 @@ void AnalysisEngine::set_tcp_idle_timeout(std::uint64_t timeout_us) noexcept {
     tcp_idle_timeout_us_ = timeout_us;
 }
 
-const std::vector<PacketRecord>& AnalysisEngine::packets() const noexcept { return packets_; }
+const std::deque<PacketRecord>& AnalysisEngine::packets() const noexcept { return packets_; }
+const PacketRecord* AnalysisEngine::packet_by_number(std::uint64_t number) const noexcept {
+    const auto found = std::lower_bound(packets_.begin(), packets_.end(), number,
+        [](const PacketRecord& packet, std::uint64_t target) { return packet.number < target; });
+    return found == packets_.end() || found->number != number ? nullptr : &*found;
+}
 const TcpConnectionTracker& AnalysisEngine::tcp_connections() const noexcept { return tcp_tracker_; }
 const TcpStreamReassembler& AnalysisEngine::tcp_streams() const noexcept { return tcp_reassembler_; }
-const std::vector<DnsObservation>& AnalysisEngine::dns_messages() const noexcept { return dns_messages_; }
-const std::vector<WirelessRelationshipEvidence>&
+const std::deque<DnsObservation>& AnalysisEngine::dns_messages() const noexcept { return dns_messages_; }
+const std::deque<WirelessRelationshipEvidence>&
 AnalysisEngine::wireless_relationship_evidence() const noexcept {
     return wireless_relationship_evidence_;
 }
@@ -528,29 +683,29 @@ std::vector<ApplicationStreamAnalysis> AnalysisEngine::application_streams() con
 
 const WirelessStatistics& AnalysisEngine::wireless_statistics() const {
     if (!wireless_statistics_cache_valid_) {
-        WirelessStatistics statistics;
-        std::map<std::pair<std::uint8_t, std::uint8_t>, std::size_t> frame_indices;
-        std::map<MacAddress, std::size_t> bssid_indices;
-        for (const auto& packet : packets_) {
-            accumulate_wireless_packet(
-                statistics, frame_indices, bssid_indices, packet.decoded);
-        }
-        wireless_statistics_cache_ = std::move(statistics);
-        wireless_frame_count_indices_ = std::move(frame_indices);
-        wireless_bssid_indices_ = std::move(bssid_indices);
+        // The cache is updated during ingestion so it remains valid after packet eviction.
         wireless_statistics_cache_valid_ = true;
     }
     return wireless_statistics_cache_;
 }
 
 std::uint64_t AnalysisEngine::total_wire_bytes() const noexcept { return total_wire_bytes_; }
+const AnalysisCounters& AnalysisEngine::counters() const noexcept { return counters_; }
+const AnalysisRetentionPolicy& AnalysisEngine::retention_policy() const noexcept { return retention_; }
+std::size_t AnalysisEngine::retained_packet_bytes() const noexcept { return retained_packet_bytes_; }
+std::uint64_t AnalysisEngine::next_packet_number() const noexcept { return next_packet_number_; }
 
 std::uint64_t AnalysisEngine::protocol_packet_count(const std::string& protocol) const noexcept {
-    return static_cast<std::uint64_t>(std::count_if(
-        packets_.begin(), packets_.end(), [&](const PacketRecord& record) {
-            return record.protocol == protocol;
-        }
-    ));
+    const auto found = lifetime_protocol_packet_counts_.find(protocol);
+    return found == lifetime_protocol_packet_counts_.end() ? 0U : found->second;
+}
+const std::map<std::string, std::uint64_t>&
+AnalysisEngine::lifetime_protocol_packet_counts() const noexcept {
+    return lifetime_protocol_packet_counts_;
+}
+const std::map<std::string, std::uint64_t>&
+AnalysisEngine::lifetime_protocol_wire_bytes() const noexcept {
+    return lifetime_protocol_wire_bytes_;
 }
 
 bool packet_matches_filter(const PacketRecord& packet, const std::string& expression, std::string& error) {

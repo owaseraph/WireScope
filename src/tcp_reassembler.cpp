@@ -13,11 +13,23 @@ void TcpStreamReassembler::observe(const Endpoint& src, const Endpoint& dst, con
     if(it!=indices_.end()&&syn){
         const auto& previous=states_[it->second];
         if(previous.initial_syn&&*previous.initial_syn!=tcp.sequence_number){
-            TcpStream s;s.source=src;s.destination=dst;streams_.push_back(std::move(s));states_.push_back({});it->second=streams_.size()-1U;
+            indices_.erase(it);
+            it = indices_.end();
         }
     }
     if(it==indices_.end()){
         if(data.empty()&&!syn)return;
+        if (max_streams_ == 0U) return;
+        while (streams_.size() >= max_streams_ && !streams_.empty()) {
+            streams_.erase(streams_.begin());
+            states_.erase(states_.begin());
+            for (auto index = indices_.begin(); index != indices_.end();) {
+                if (index->second == 0U) index = indices_.erase(index);
+                else { --index->second; ++index; }
+            }
+            it = indices_.find(key);
+            if (history_evicted_count_ != UINT64_MAX) ++history_evicted_count_;
+        }
         TcpStream s;s.source=src;s.destination=dst;streams_.push_back(std::move(s));states_.push_back({});it=indices_.emplace(key,streams_.size()-1U).first;
     }
     auto idx=it->second;auto& s=streams_[idx];auto& st=states_[idx];sat(s.segments);
@@ -54,5 +66,59 @@ void TcpStreamReassembler::observe(const Endpoint& src, const Endpoint& dst, con
         else sat(s.retransmitted_bytes);
     }
     s.pending_bytes=st.pending.size();
+    while (retained_payload_bytes() > max_payload_bytes_ && !streams_.empty()) {
+        std::size_t victim = 0U;
+        if (victim == idx && streams_.size() > 1U) victim = streams_.size() - 1U;
+        streams_.erase(streams_.begin() + static_cast<std::ptrdiff_t>(victim));
+        states_.erase(states_.begin() + static_cast<std::ptrdiff_t>(victim));
+        if (history_evicted_count_ != UINT64_MAX) ++history_evicted_count_;
+        for (auto entry = indices_.begin(); entry != indices_.end();) {
+            if (entry->second == victim) entry = indices_.erase(entry);
+            else {
+                if (entry->second > victim) --entry->second;
+                ++entry;
+            }
+        }
+        if (idx > victim) --idx;
+    }
+}
+
+void TcpStreamReassembler::set_history_limits(std::size_t max_streams,
+                                              std::size_t max_payload_bytes) noexcept {
+    max_streams_ = max_streams;
+    max_payload_bytes_ = max_payload_bytes;
+}
+
+std::size_t TcpStreamReassembler::retained_payload_bytes() const noexcept {
+    std::size_t total = 0U;
+    for (const auto& stream : streams_) {
+        if (stream.payload.size() > std::numeric_limits<std::size_t>::max() - total)
+            return std::numeric_limits<std::size_t>::max();
+        total += stream.payload.size();
+    }
+    for (const auto& state : states_) {
+        if (state.pending.size() > std::numeric_limits<std::size_t>::max() - total)
+            return std::numeric_limits<std::size_t>::max();
+        total += state.pending.size();
+    }
+    return total;
+}
+
+std::size_t TcpStreamReassembler::expire_idle(std::uint64_t now_us,
+                                              std::uint64_t timeout_us) {
+    std::size_t expired = 0U;
+    for (auto entry = indices_.begin(); entry != indices_.end();) {
+        const auto& stream = streams_[entry->second];
+        if (now_us >= stream.last_seen_us && now_us - stream.last_seen_us >= timeout_us) {
+            states_[entry->second].pending.clear();
+            streams_[entry->second].pending_bytes = 0U;
+            entry = indices_.erase(entry);
+            ++expired;
+            if (expired_stream_count_ != UINT64_MAX) ++expired_stream_count_;
+        } else {
+            ++entry;
+        }
+    }
+    return expired;
 }
 }

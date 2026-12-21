@@ -190,7 +190,7 @@ protected:
         const QRectF plot(58.0, 38.0, std::max(10, width() - 82), std::max(10, height() - 78));
         painter.setPen(QColor("#dbeafe"));
         painter.drawText(QRectF(12.0, 8.0, width() - 24.0, 22.0), Qt::AlignLeft | Qt::AlignVCenter,
-                         tr("Traffic over capture time"));
+                          tr("Traffic over retained packet history"));
         painter.setPen(QPen(QColor("#263449"), 1.0));
         for (int i = 0; i <= 4; ++i) {
             const qreal y = plot.top() + plot.height() * static_cast<qreal>(i) / 4.0;
@@ -246,6 +246,10 @@ StatisticsWidget::StatisticsWidget(QWidget* parent) : QWidget(parent) {
     metrics->addWidget(new MetricCard(tr("Average packets/s"), packet_rate_value_, this), 0, 3);
     metrics->addWidget(new MetricCard(tr("Average throughput"), throughput_value_, this), 0, 4);
     layout->addLayout(metrics);
+    history_status_label_ = new QLabel(this);
+    history_status_label_->setObjectName(QStringLiteral("historyStatusLabel"));
+    history_status_label_->setWordWrap(true);
+    layout->addWidget(history_status_label_);
 
     chart_ = new TrafficChartWidget(this);
     layout->addWidget(chart_, 2);
@@ -322,8 +326,8 @@ StatisticsWidget::StatisticsWidget(QWidget* parent) : QWidget(parent) {
     wireless_pair_table_->setObjectName(QStringLiteral("wirelessPairTable"));
     wireless_pair_table_->setColumnCount(6);
     wireless_pair_table_->setHorizontalHeaderLabels({
-        tr("Station"), tr("BSSID"), tr("Capture summary"), tr("First packet"),
-        tr("Last packet"), tr("Evidence count")
+            tr("Station"), tr("BSSID"), tr("Capture summary"), tr("First packet"),
+        tr("Last packet"), tr("Observed evidence")
     });
     wireless_pair_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     wireless_pair_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -339,20 +343,27 @@ StatisticsWidget::StatisticsWidget(QWidget* parent) : QWidget(parent) {
 
 void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
     const auto& packets = engine.packets();
-    const std::uint64_t total_packets = static_cast<std::uint64_t>(packets.size());
+    const std::uint64_t total_packets = engine.counters().packets_analyzed;
     const std::uint64_t total_bytes = engine.total_wire_bytes();
 
     std::uint64_t first_timestamp = 0U;
     std::uint64_t last_timestamp = 0U;
+    std::uint64_t history_first_timestamp = 0U;
+    std::uint64_t history_last_timestamp = 0U;
     if (!packets.empty()) {
-        first_timestamp = packets.front().captured.timestamp_us;
-        last_timestamp = first_timestamp;
+        history_first_timestamp = packets.front().captured.timestamp_us;
+        history_last_timestamp = history_first_timestamp;
         for (const auto& packet : packets) {
-            first_timestamp = std::min(first_timestamp, packet.captured.timestamp_us);
-            last_timestamp = std::max(last_timestamp, packet.captured.timestamp_us);
+            history_first_timestamp = std::min(history_first_timestamp, packet.captured.timestamp_us);
+            history_last_timestamp = std::max(history_last_timestamp, packet.captured.timestamp_us);
         }
     }
-    const double duration_seconds = packets.empty() ? 0.0 :
+    if (engine.counters().first_packet_timestamp_us &&
+        engine.counters().last_packet_timestamp_us) {
+        first_timestamp = *engine.counters().first_packet_timestamp_us;
+        last_timestamp = *engine.counters().last_packet_timestamp_us;
+    }
+    const double duration_seconds = total_packets == 0U ? 0.0 :
         std::max(0.001, static_cast<double>(last_timestamp - first_timestamp) / 1'000'000.0);
 
     packet_value_->setText(QString::number(static_cast<qulonglong>(total_packets)));
@@ -367,11 +378,10 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
 
     std::map<QString, std::uint64_t> protocol_counts;
     std::map<QString, std::uint64_t> protocol_bytes;
-    for (const auto& packet : packets) {
-        const QString protocol = QString::fromStdString(packet.protocol);
-        ++protocol_counts[protocol];
-        protocol_bytes[protocol] += packet.captured.wire_length;
-    }
+    for (const auto& [protocol, count] : engine.lifetime_protocol_packet_counts())
+        protocol_counts[QString::fromStdString(protocol)] = count;
+    for (const auto& [protocol, bytes] : engine.lifetime_protocol_wire_bytes())
+        protocol_bytes[QString::fromStdString(protocol)] = bytes;
     protocol_table_->setRowCount(static_cast<int>(protocol_counts.size()));
     int row = 0;
     for (const auto& [protocol, count] : protocol_counts) {
@@ -410,9 +420,12 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
     std::vector<double> packets_per_bucket(bucket_count, 0.0);
     std::vector<double> bytes_per_bucket(bucket_count, 0.0);
     if (!packets.empty()) {
-        const std::uint64_t span_us = std::max<std::uint64_t>(1U, last_timestamp - first_timestamp + 1U);
+        const std::uint64_t span_us = std::max<std::uint64_t>(
+            1U, history_last_timestamp - history_first_timestamp + 1U);
+        const double history_duration_seconds = std::max(
+            0.001, static_cast<double>(span_us) / 1'000'000.0);
         for (const auto& packet : packets) {
-            const std::uint64_t elapsed = packet.captured.timestamp_us - first_timestamp;
+            const std::uint64_t elapsed = packet.captured.timestamp_us - history_first_timestamp;
             const long double position = static_cast<long double>(elapsed) *
                 static_cast<long double>(bucket_count) / static_cast<long double>(span_us);
             const std::size_t bucket = std::min<std::size_t>(bucket_count - 1U,
@@ -420,13 +433,36 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
             packets_per_bucket[bucket] += 1.0;
             bytes_per_bucket[bucket] += static_cast<double>(packet.captured.wire_length);
         }
-        const double bucket_seconds = std::max(0.001, duration_seconds / static_cast<double>(bucket_count));
+        const double bucket_seconds = std::max(
+            0.001, history_duration_seconds / static_cast<double>(bucket_count));
         for (std::size_t i = 0U; i < bucket_count; ++i) {
             packets_per_bucket[i] /= bucket_seconds;
             bytes_per_bucket[i] /= bucket_seconds;
         }
     }
     chart_->setSamples(std::move(packets_per_bucket), std::move(bytes_per_bucket));
+    history_status_label_->setText(tr(
+        "Lifetime analyzed: %1 packets, %2 wire bytes. Retained packet detail: %3/%10 records (%4 captured bytes of %11 budget); %5 records evicted. TCP: %6 active / %7 retained connections (%12 expired, %13 history-evicted, %14 rejected by active cap). Wireless pairs shown: %8 of %9. Timeline shows retained history only.")
+        .arg(static_cast<qulonglong>(engine.counters().packets_analyzed))
+        .arg(static_cast<qulonglong>(engine.total_wire_bytes()))
+        .arg(static_cast<qulonglong>(packets.size()))
+        .arg(static_cast<qulonglong>(engine.retained_packet_bytes()))
+        .arg(static_cast<qulonglong>(engine.counters().packet_records_evicted))
+        .arg(static_cast<qulonglong>(engine.tcp_connections().active_size()))
+        .arg(static_cast<qulonglong>(engine.tcp_connections().size()))
+        .arg(static_cast<qulonglong>(std::min<std::size_t>(
+            engine.wireless_relationships().size(), 1000U)))
+        .arg(static_cast<qulonglong>(engine.wireless_relationships().size()))
+        .arg(static_cast<qulonglong>(engine.retention_policy().max_packet_records))
+        .arg(format_bytes(static_cast<std::uint64_t>(
+            engine.retention_policy().max_captured_packet_bytes)))
+        .arg(static_cast<qulonglong>(engine.tcp_connections().expired_count()))
+        .arg(static_cast<qulonglong>(engine.tcp_connections().history_evicted_count()))
+        .arg(static_cast<qulonglong>(engine.counters().tcp_connection_flows_not_tracked)) + tr(
+            " Wireless tracking caps: %1 distinct BSSIDs; %2 device addresses; %3 station/BSSID pairs.")
+            .arg(static_cast<qulonglong>(engine.retention_policy().max_wireless_bssids))
+            .arg(static_cast<qulonglong>(engine.retention_policy().max_wireless_devices))
+            .arg(static_cast<qulonglong>(engine.retention_policy().max_wireless_relationships)));
 
     const auto& wireless = engine.wireless_statistics();
     wireless_frame_table_->setRowCount(static_cast<int>(wireless.frame_counts.size()));
@@ -503,16 +539,22 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
             .arg(static_cast<qulonglong>(bssid_rows))
             .arg(static_cast<qulonglong>(wireless.bssids.size())));
     }
+    if (engine.counters().wireless_bssids_not_tracked != 0U ||
+        engine.counters().wireless_devices_not_tracked != 0U ||
+        engine.counters().wireless_relationships_not_tracked != 0U) {
+        wireless_status_label_->setText(wireless_status_label_->text() + tr(
+            " Aggregate cardinality caps skipped %1 BSSIDs, %2 device addresses and %3 pairs.")
+            .arg(static_cast<qulonglong>(engine.counters().wireless_bssids_not_tracked))
+            .arg(static_cast<qulonglong>(engine.counters().wireless_devices_not_tracked))
+            .arg(static_cast<qulonglong>(engine.counters().wireless_relationships_not_tracked)));
+    }
 
     const auto& evidence = engine.wireless_relationship_evidence();
     constexpr std::size_t relationship_rows_limit = 1000U;
     const std::size_t relationship_rows = std::min(evidence.size(), relationship_rows_limit);
-    if (evidence.size() < wireless_relationship_rows_rendered_) {
-        wireless_relationship_table_->setRowCount(0);
-        wireless_relationship_rows_rendered_ = 0U;
-    }
-    for (std::size_t index = wireless_relationship_rows_rendered_;
-         index < relationship_rows; ++index) {
+    const std::size_t relationship_start = evidence.size() - relationship_rows;
+    wireless_relationship_table_->setRowCount(static_cast<int>(relationship_rows));
+    for (std::size_t index = relationship_start; index < evidence.size(); ++index) {
         const auto& item = evidence[index];
         const auto mac = [](const std::optional<wirescope::MacAddress>& value) {
             return value ? QString::fromStdString(wirescope::format_mac(*value)) : QStringLiteral("—");
@@ -526,18 +568,18 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
             QString::number(static_cast<qulonglong>(item.packet_number)), ssid,
             details.isEmpty() ? QStringLiteral("—") : details
         };
-        const int row = wireless_relationship_table_->rowCount();
-        wireless_relationship_table_->insertRow(row);
+        const int row = static_cast<int>(index - relationship_start);
         for (int column = 0; column < static_cast<int>(values.size()); ++column) {
             auto* cell = readonly_cell(values[static_cast<std::size_t>(column)]);
             cell->setToolTip(values[static_cast<std::size_t>(column)]);
             wireless_relationship_table_->setItem(row, column, cell);
         }
     }
-    wireless_relationship_rows_rendered_ = relationship_rows;
     const auto& relationships = engine.wireless_relationships();
-    wireless_pair_table_->setRowCount(static_cast<int>(relationships.size()));
-    for (std::size_t index = 0U; index < relationships.size(); ++index) {
+    constexpr std::size_t wireless_pair_display_limit = 1000U;
+    const std::size_t pairs_shown = std::min(relationships.size(), wireless_pair_display_limit);
+    wireless_pair_table_->setRowCount(static_cast<int>(pairs_shown));
+    for (std::size_t index = 0U; index < pairs_shown; ++index) {
         const auto& pair = relationships[index];
         const auto packet = [](std::uint64_t number) {
             return QString::number(static_cast<qulonglong>(number));
@@ -547,7 +589,7 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
             QString::fromStdString(wirescope::format_mac(pair.bssid)),
             wireless_relationship_state_name(pair.state),
             packet(pair.first_packet_number), packet(pair.last_packet_number),
-            packet(static_cast<std::uint64_t>(pair.evidence_packet_numbers.size()))
+            packet(pair.observed_evidence_count)
         };
         for (int column = 0; column < static_cast<int>(values.size()); ++column)
             wireless_pair_table_->setItem(static_cast<int>(index), column,
@@ -555,7 +597,7 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
     }
     if (evidence.size() > relationship_rows_limit) {
         wireless_status_label_->setText(wireless_status_label_->text() + tr(
-            " Device / management evidence: showing the first %1 of %2 observations.")
+            " Device / management evidence: showing the latest %1 of %2 retained observations.")
             .arg(static_cast<qulonglong>(relationship_rows_limit))
             .arg(static_cast<qulonglong>(evidence.size())));
     }

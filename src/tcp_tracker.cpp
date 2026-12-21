@@ -29,19 +29,35 @@ void TcpConnectionTracker::observe(const PacketSummary& p, std::uint64_t ts) {
     constexpr std::uint8_t SYN=0x02, ACK=0x10, FIN=0x01, RST=0x04;
     const bool syn=(t->flags&SYN)!=0, ack=(t->flags&ACK)!=0;
     if(it!=active_.end() && syn && !ack) {
-        auto& old=connections_[it->second];
+            auto& old=*it->second;
         if(old.has_initiator && old.initiator==src && old.has_syn_sequence &&
            old.initial_syn_sequence!=t->sequence_number) {
-            old.expired=true; active_.erase(it); it=active_.end();
+            old.expired=true;
+            if (expired_count_ != UINT64_MAX) ++expired_count_;
+            active_.erase(it); it=active_.end();
         }
     }
     if(it==active_.end()) {
+        if (max_connections_ == 0U || max_active_connections_ == 0U) return;
+        if (active_.size() >= max_active_connections_) {
+            if (active_limit_rejected_count_ != UINT64_MAX) ++active_limit_rejected_count_;
+            return;
+        }
+        while (connections_.size() >= max_connections_ && !connections_.empty()) {
+            const auto& oldest = connections_.front();
+            Key oldest_key{oldest.a, oldest.b};
+            const auto active = active_.find(oldest_key);
+            if (active != active_.end() && active->second == &connections_.front())
+                active_.erase(active);
+            connections_.erase(connections_.begin());
+            if (history_evicted_count_ != UINT64_MAX) ++history_evicted_count_;
+        }
         TcpConnection c; c.id=next_id_++; c.a=key.a;c.b=key.b;c.first_seen_us=ts;c.last_seen_us=ts;
         if(syn&&!ack){c.initiator=src;c.has_initiator=true;c.state_a=(src==key.a?TcpState::SynSent:TcpState::Unknown);c.state_b=(src==key.b?TcpState::SynSent:TcpState::Unknown);}
         else {c.state_a=TcpState::Midstream;c.state_b=TcpState::Midstream;}
-        connections_.push_back(c); const auto idx=connections_.size()-1; it=active_.emplace(key,idx).first;
+        connections_.push_back(c); it=active_.emplace(key,&connections_.back()).first;
     }
-    auto& c=connections_[it->second]; c.last_seen_us=std::max(c.last_seen_us,ts); sat_add(c.packets,1); sat_add(c.bytes,p.captured_length);
+    auto& c=*it->second; c.last_seen_us=std::max(c.last_seen_us,ts); sat_add(c.packets,1); sat_add(c.bytes,p.captured_length);
     const bool ab=src==c.a; sat_add(ab?c.packets_a_to_b:c.packets_b_to_a,1);sat_add(ab?c.bytes_a_to_b:c.bytes_b_to_a,p.captured_length);
     if(syn&&!ack){sat_add(c.syn,1);c.initiator=src;c.has_initiator=true;c.initial_syn_sequence=t->sequence_number;c.has_syn_sequence=true;(ab?c.state_a:c.state_b)=TcpState::SynSent;(ab?c.state_b:c.state_a)=TcpState::SynReceived;}
     if(syn&&ack){sat_add(c.syn_ack,1);(ab?c.state_a:c.state_b)=TcpState::SynReceived;(ab?c.state_b:c.state_a)=TcpState::SynSent;}
@@ -50,9 +66,14 @@ void TcpConnectionTracker::observe(const PacketSummary& p, std::uint64_t ts) {
     if(t->flags&RST){sat_add(c.rst,1);c.state_a=TcpState::Reset;c.state_b=TcpState::Reset;}
     if(c.state_a==TcpState::FinWait&&c.state_b==TcpState::FinWait){c.state_a=TcpState::TimeWait;c.state_b=TcpState::Closed;}
 }
+void TcpConnectionTracker::set_history_limits(std::size_t max_connections,
+                                              std::size_t max_active_connections) noexcept {
+    max_connections_ = max_connections;
+    max_active_connections_ = max_active_connections;
+}
 std::size_t TcpConnectionTracker::expire_idle(std::uint64_t now,std::uint64_t timeout){
     std::size_t n=0; for(auto it=active_.begin();it!=active_.end();) {
-        auto& c=connections_[it->second]; if(now>=c.last_seen_us && now-c.last_seen_us>=timeout){c.expired=true;it=active_.erase(it);++n;}else ++it;
+        auto& c=*it->second; if(now>=c.last_seen_us && now-c.last_seen_us>=timeout){c.expired=true;it=active_.erase(it);++n;if(expired_count_!=UINT64_MAX)++expired_count_;}else ++it;
     } return n;
 }
 }

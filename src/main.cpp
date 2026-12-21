@@ -14,6 +14,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <deque>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -40,6 +42,7 @@ std::string running_executable_path(const char* argument_zero) {
 struct Options {
     std::string input,interface_name,filter,json_path,csv_path,timeout_label{"300s"};
     std::uint64_t timeout_us{300000000};
+    std::size_t max_history_packets{100'000U};
     bool promiscuous{},list_interfaces{},help{},quiet{};
 };
 struct Term {std::string kind,value;};
@@ -101,13 +104,37 @@ struct PacketFilter {
 std::vector<std::string> words(std::string_view s){std::istringstream in{std::string(s)};std::vector<std::string> out;std::string x;while(in>>x)out.push_back(x);return out;}
 bool parse_filter(const std::string& s,PacketFilter& f,std::string& err){auto w=words(s);for(std::size_t i=0;i<w.size();){if(w[i]=="and"){++i;continue;}if(w[i]=="tcp"||w[i]=="udp"||w[i]=="ip"||w[i]=="ip6"||w[i]=="icmp6"){f.terms.push_back({w[i],{}});++i;if(i<w.size()&&w[i]=="port"){if(i+1>=w.size()){err="expected port number after 'port'";return false;}f.terms.push_back({"port",w[i+1]});i+=2;}continue;}if(w[i]=="port"){if(i+1>=w.size()){err="expected port number";return false;}f.terms.push_back({"port",w[i+1]});i+=2;continue;}if(w[i]=="src"||w[i]=="dst"){if(i+2>=w.size()||w[i+1]!="port"){err="expected 'src port N' or 'dst port N'";return false;}f.terms.push_back({w[i]+"port",w[i+2]});i+=3;continue;}if(w[i]=="host"){if(i+1>=w.size()){err="expected host address";return false;}f.terms.push_back({"host",w[i+1]});i+=2;continue;}err="unsupported filter token: "+w[i]+" (supported: tcp, udp, ip, ip6, icmp6, port N, src/dst port N, host IP)";return false;}return true;}
 bool parse_duration(std::string s,std::uint64_t& us){std::uint64_t mult=1000000;std::string_view v=s;if(v.ends_with("ms")){mult=1000;v.remove_suffix(2);}else if(v.ends_with("s")){mult=1000000;v.remove_suffix(1);}else if(v.ends_with("m")){mult=60000000;v.remove_suffix(1);}else if(v.ends_with("h")){mult=3600000000ULL;v.remove_suffix(1);}std::uint64_t n{};auto [p,e]=std::from_chars(v.data(),v.data()+v.size(),n);if(e!=std::errc{}||p!=v.data()+v.size()||n>UINT64_MAX/mult)return false;us=n*mult;return true;}
-void usage(const char* exe){std::cout<<"WireScope — C++20 packet analyzer\n\nUsage: "<<exe<<" [options] <capture.pcap>\n\nOptions:\n  -r, --read FILE          Read classic PCAP file\n  -i, --interface NAME    Live capture on Linux interface\n      --list-interfaces   List network interfaces\n      --filter EXPR       Filter: tcp, udp, ip, ip6, icmp6, port N,\n                          src/dst port N, host IP; combine with 'and'\n      --idle-timeout TIME TCP idle timeout (ms, s, m, h; default 300s)\n      --promiscuous       Enable promiscuous mode for live capture\n      --no-promiscuous    Disable promiscuous mode (default)\n      --export-json FILE  Write full analysis report as JSON\n      --export-csv FILE   Write packet summary as CSV\n      --quiet             Suppress per-packet console output\n  -h, --help              Show this help\n\nExamples:\n  "<<exe<<" tcp-test.pcap\n  "<<exe<<" --filter 'tcp and port 8080' tcp-test.pcap\n  "<<exe<<" -i lo --filter 'udp port 53'\n  "<<exe<<" capture.pcap --export-json report.json --export-csv packets.csv\n";}
-bool parse_args(int argc,char**argv,Options&o,std::string&err){for(int i=1;i<argc;++i){std::string a=argv[i];auto value=[&](std::string&dst){if(i+1>=argc){err="missing value after "+a;return false;}dst=argv[++i];return true;};if(a=="-h"||a=="--help")o.help=true;else if(a=="--list-interfaces")o.list_interfaces=true;else if(a=="--promiscuous")o.promiscuous=true;else if(a=="--no-promiscuous")o.promiscuous=false;else if(a=="--quiet")o.quiet=true;else if(a=="-r"||a=="--read"){if(!value(o.input))return false;}else if(a=="-i"||a=="--interface"){if(!value(o.interface_name))return false;}else if(a=="--filter"){if(!value(o.filter))return false;}else if(a=="--export-json"){if(!value(o.json_path))return false;}else if(a=="--export-csv"){if(!value(o.csv_path))return false;}else if(a=="--idle-timeout"){if(!value(o.timeout_label))return false;if(!parse_duration(o.timeout_label,o.timeout_us)){err="invalid idle timeout";return false;}}else if(!a.empty()&&a[0]=='-'){err="unknown option: "+a;return false;}else if(o.input.empty())o.input=a;else{err="more than one input capture was specified";return false;}}if(o.input.empty()&&o.interface_name.empty()&&!o.list_interfaces&&!o.help){err="specify a capture file or --interface";return false;}if(!o.input.empty()&&!o.interface_name.empty()){err="choose offline file or live interface, not both";return false;}return true;}
+ void usage(const char* exe){std::cout<<"WireScope — C++20 packet analyzer\n\nUsage: "<<exe<<" [options] <capture.pcap>\n\nOptions:\n  -r, --read FILE          Read classic PCAP file\n  -i, --interface NAME    Live capture on Linux interface\n      --list-interfaces   List network interfaces\n      --filter EXPR       Filter: tcp, udp, ip, ip6, icmp6, port N,\n                          src/dst port N, host IP; combine with 'and'\n      --idle-timeout TIME TCP idle timeout (ms, s, m, h; default 300s)\n      --history-packets N Retain at most N packet summaries (default 100000)\n      --promiscuous       Enable promiscuous mode for live capture\n      --no-promiscuous    Disable promiscuous mode (default)\n      --export-json FILE  Write report with explicit history completeness\n      --export-csv FILE   Write retained packet summaries as CSV\n      --quiet             Suppress per-packet console output\n  -h, --help              Show this help\n\nExamples:\n  "<<exe<<" tcp-test.pcap\n  "<<exe<<" --filter 'tcp and port 8080' tcp-test.pcap\n  "<<exe<<" -i lo --filter 'udp port 53'\n  "<<exe<<" capture.pcap --history-packets 50000 --export-json report.json\n";}
+bool parse_args(int argc,char**argv,Options&o,std::string&err){for(int i=1;i<argc;++i){std::string a=argv[i];auto value=[&](std::string&dst){if(i+1>=argc){err="missing value after "+a;return false;}dst=argv[++i];return true;};if(a=="-h"||a=="--help")o.help=true;else if(a=="--list-interfaces")o.list_interfaces=true;else if(a=="--promiscuous")o.promiscuous=true;else if(a=="--no-promiscuous")o.promiscuous=false;else if(a=="--quiet")o.quiet=true;else if(a=="-r"||a=="--read"){if(!value(o.input))return false;}else if(a=="-i"||a=="--interface"){if(!value(o.interface_name))return false;}else if(a=="--filter"){if(!value(o.filter))return false;}else if(a=="--export-json"){if(!value(o.json_path))return false;}else if(a=="--export-csv"){if(!value(o.csv_path))return false;}else if(a=="--history-packets"){std::string text;if(!value(text))return false;std::uint64_t count{};auto [end,ec]=std::from_chars(text.data(),text.data()+text.size(),count);if(ec!=std::errc{}||end!=text.data()+text.size()||count>std::numeric_limits<std::size_t>::max()){err="invalid packet history limit";return false;}o.max_history_packets=static_cast<std::size_t>(count);}else if(a=="--idle-timeout"){if(!value(o.timeout_label))return false;if(!parse_duration(o.timeout_label,o.timeout_us)){err="invalid idle timeout";return false;}}else if(!a.empty()&&a[0]=='-'){err="unknown option: "+a;return false;}else if(o.input.empty())o.input=a;else{err="more than one input capture was specified";return false;}}if(o.input.empty()&&o.interface_name.empty()&&!o.list_interfaces&&!o.help){err="specify a capture file or --interface";return false;}if(!o.input.empty()&&!o.interface_name.empty()){err="choose offline file or live capture, not both";return false;}return true;}
 
 struct PacketRow {std::uint64_t number{},timestamp{};std::size_t caplen{};std::uint32_t wirelen{};std::string src,dst,network_source,network_destination,protocol,error,info;std::uint16_t sport{},dport{},ether_type{};std::optional<std::uint8_t> network_version;wirescope::LinkType link_type;std::optional<wirescope::WirelessPacketInfo> wireless;};
 struct DnsRow {wirescope::Endpoint src,dst;wirescope::DnsMessage message;};
 struct StreamAnalysis {std::size_t index{};wirescope::Endpoint src,dst;std::vector<wirescope::HttpMessage> http;std::optional<wirescope::TlsClientHello> tls;};
-struct Context {wirescope::TcpConnectionTracker tracker;wirescope::TcpStreamReassembler reassembler;std::vector<PacketRow> packets;std::vector<DnsRow> dns;std::uint64_t count{},timeout_us{300000000};PacketFilter filter;bool quiet{};};
+ struct Context {wirescope::TcpConnectionTracker tracker;wirescope::TcpStreamReassembler reassembler;std::deque<PacketRow> packets;std::deque<DnsRow> dns;std::deque<std::size_t> dns_estimated_bytes;std::uint64_t count{},wire_bytes{},packet_history_evicted{},packet_history_omitted{},dns_evicted{},latest_timestamp{},timeout_us{300000000};std::size_t dns_retained_bytes{};bool has_timestamp{};std::size_t max_history_packets{100'000U};PacketFilter filter;bool quiet{};};
+ constexpr std::size_t max_cli_dns_observations=10'000U;
+ constexpr std::size_t max_cli_dns_bytes=16U*1024U*1024U;
+ std::size_t estimate_dns_bytes(const wirescope::DnsMessage& message) {
+     std::size_t total=sizeof(wirescope::DnsMessage);
+     const auto add=[&total](std::size_t value) {
+         total=value>std::numeric_limits<std::size_t>::max()-total
+             ? std::numeric_limits<std::size_t>::max() : total+value;
+     };
+     for(const auto& question:message.questions) {
+         add(sizeof(wirescope::DnsQuestion));
+         add(question.name.size());
+     }
+     const auto records=[&add](const auto& values) {
+         for(const auto& record:values) {
+             add(sizeof(wirescope::DnsRecord));
+             add(record.name.size());
+             add(record.value.size());
+         }
+     };
+     records(message.answers);
+     records(message.authorities);
+     records(message.additional);
+     return total;
+ }
 struct PayloadView {wirescope::Endpoint src,dst;std::span<const std::uint8_t> data;};
 std::optional<PayloadView> transport_payload(const wirescope::PacketSummary&p,std::span<const std::uint8_t> frame,bool want_tcp){
   const std::size_t net=p.wireless&&p.wireless->network_payload_offset?*p.wireless->network_payload_offset:14U+p.vlan_tags.size()*4U;std::string sa,da;std::size_t hlen=0,transport=0;const wirescope::TransportInfo* tr=nullptr;
@@ -127,10 +154,10 @@ std::optional<PayloadView> transport_payload(const wirescope::PacketSummary&p,st
 }
  std::string protocol_of(const wirescope::PacketSummary&p){return wirescope::packet_protocol_name(p);}
  void print_packet(const PacketRow&r,const wirescope::PacketSummary&p){std::cout<<'#'<<r.number<<"  ts="<<r.timestamp<<"us  caplen="<<r.caplen<<" wirelen="<<r.wirelen<<'\n';if(p.wireless){std::cout<<"    "<<r.protocol<<"  "<<r.src<<" -> "<<r.dst<<"  "<<wirescope::packet_info_string(p)<<'\n';}else if(!r.error.empty()&&r.error.starts_with("unsupported "))std::cout<<"    Link      "<<r.error<<'\n';else std::cout<<"    Ethernet  "<<p.source_mac<<" -> "<<p.destination_mac<<"  ether=0x"<<std::hex<<p.ether_type<<std::dec<<'\n';if(p.ipv4)std::cout<<"    IPv4      "<<p.ipv4->source_address<<" -> "<<p.ipv4->destination_address<<"  ttl="<<unsigned(p.ipv4->ttl)<<"  protocol="<<unsigned(p.ipv4->protocol)<<'\n';if(p.ipv6)std::cout<<"    IPv6      "<<p.ipv6->source_address<<" -> "<<p.ipv6->destination_address<<"  hop_limit="<<unsigned(p.ipv6->hop_limit)<<"  payload="<<p.ipv6->payload_length<<" B\n";if(p.ipv4&&p.ipv4->transport){if(auto*t=std::get_if<wirescope::TcpInfo>(&*p.ipv4->transport))std::cout<<"    TCP       "<<t->source_port<<" -> "<<t->destination_port<<" flags="<<wirescope::format_tcp_flags(t->flags)<<" seq="<<t->sequence_number<<'\n';else if(auto*u=std::get_if<wirescope::UdpInfo>(&*p.ipv4->transport))std::cout<<"    UDP       "<<u->source_port<<" -> "<<u->destination_port<<" length="<<u->length<<'\n';}else if(p.ipv6&&p.ipv6->transport){if(auto*t=std::get_if<wirescope::TcpInfo>(&*p.ipv6->transport))std::cout<<"    TCP       "<<t->source_port<<" -> "<<t->destination_port<<" flags="<<wirescope::format_tcp_flags(t->flags)<<" seq="<<t->sequence_number<<'\n';else if(auto*u=std::get_if<wirescope::UdpInfo>(&*p.ipv6->transport))std::cout<<"    UDP       "<<u->source_port<<" -> "<<u->destination_port<<" length="<<u->length<<'\n';}if(!p.parse_error.empty()&&!p.parse_error.starts_with("unsupported ")&&!p.wireless)std::cout<<"    Parse     "<<p.parse_error<<'\n';}
-  bool process(Context&c,const wirescope::CapturedPacket& raw){const auto frame=std::span<const std::uint8_t>(raw.bytes);auto summary=wirescope::decode_packet(raw.link_type,frame,raw.wire_length);if(!c.filter.matches(summary,raw))return true;++c.count;c.tracker.observe(summary,raw.timestamp_us);PacketRow row;row.number=c.count;row.timestamp=raw.timestamp_us;row.caplen=frame.size();row.wirelen=raw.wire_length;row.protocol=protocol_of(summary);row.error=summary.parse_error;row.info=wirescope::packet_info_string(summary);row.link_type=raw.link_type;row.wireless=summary.wireless;row.ether_type=summary.ether_type;auto setip=[&](const std::string&s,const std::string&d,std::uint8_t version){row.src=s;row.dst=d;row.network_source=s;row.network_destination=d;row.network_version=version;};if(summary.ipv4)setip(summary.ipv4->source_address,summary.ipv4->destination_address,4U);if(summary.ipv6)setip(summary.ipv6->source_address,summary.ipv6->destination_address,6U);if(summary.wireless&&summary.wireless->ieee80211){const auto& wireless_frame=*summary.wireless->ieee80211;if(wireless_frame.transmitter)row.src=wirescope::format_mac(*wireless_frame.transmitter);if(wireless_frame.receiver)row.dst=wirescope::format_mac(*wireless_frame.receiver);}
+  bool process(Context&c,const wirescope::CapturedPacket& raw){const auto frame=std::span<const std::uint8_t>(raw.bytes);auto summary=wirescope::decode_packet(raw.link_type,frame,raw.wire_length);if(!c.filter.matches(summary,raw))return true;++c.count;c.latest_timestamp=c.has_timestamp?std::max(c.latest_timestamp,raw.timestamp_us):raw.timestamp_us;c.has_timestamp=true;c.tracker.observe(summary,raw.timestamp_us);static_cast<void>(c.reassembler.expire_idle(raw.timestamp_us,c.timeout_us));PacketRow row;row.number=c.count;row.timestamp=raw.timestamp_us;row.caplen=frame.size();row.wirelen=raw.wire_length;row.protocol=protocol_of(summary);row.error=summary.parse_error;row.info=wirescope::packet_info_string(summary);row.link_type=raw.link_type;row.wireless=summary.wireless;row.ether_type=summary.ether_type;auto setip=[&](const std::string&s,const std::string&d,std::uint8_t version){row.src=s;row.dst=d;row.network_source=s;row.network_destination=d;row.network_version=version;};if(summary.ipv4)setip(summary.ipv4->source_address,summary.ipv4->destination_address,4U);if(summary.ipv6)setip(summary.ipv6->source_address,summary.ipv6->destination_address,6U);if(summary.wireless&&summary.wireless->ieee80211){const auto& wireless_frame=*summary.wireless->ieee80211;if(wireless_frame.transmitter)row.src=wirescope::format_mac(*wireless_frame.transmitter);if(wireless_frame.receiver)row.dst=wirescope::format_mac(*wireless_frame.receiver);}
  if(auto tcp=transport_payload(summary,frame,true)){const auto* t=summary.ipv4&&summary.ipv4->transport?std::get_if<wirescope::TcpInfo>(&*summary.ipv4->transport):nullptr; if(!t&&summary.ipv6&&summary.ipv6->transport)t=std::get_if<wirescope::TcpInfo>(&*summary.ipv6->transport);if(t){row.sport=t->source_port;row.dport=t->destination_port;c.reassembler.observe(tcp->src,tcp->dst,*t,tcp->data,raw.timestamp_us);}}
- if(auto udp=transport_payload(summary,frame,false)){const auto* u=summary.ipv4&&summary.ipv4->transport?std::get_if<wirescope::UdpInfo>(&*summary.ipv4->transport):nullptr;if(!u&&summary.ipv6&&summary.ipv6->transport)u=std::get_if<wirescope::UdpInfo>(&*summary.ipv6->transport);if(u){row.sport=u->source_port;row.dport=u->destination_port;if((u->source_port==53||u->destination_port==53||u->source_port==5353||u->destination_port==5353)&&!udp->data.empty()){auto result=wirescope::parse_dns(udp->data);if(result)c.dns.push_back({udp->src,udp->dst,*result.message});}}}
- c.packets.push_back(row);if(!c.quiet)print_packet(row,summary);return true;}
+   if(auto udp=transport_payload(summary,frame,false)){const auto* u=summary.ipv4&&summary.ipv4->transport?std::get_if<wirescope::UdpInfo>(&*summary.ipv4->transport):nullptr;if(!u&&summary.ipv6&&summary.ipv6->transport)u=std::get_if<wirescope::UdpInfo>(&*summary.ipv6->transport);if(u){row.sport=u->source_port;row.dport=u->destination_port;if((u->source_port==53||u->destination_port==53||u->source_port==5353||u->destination_port==5353)&&!udp->data.empty()){auto result=wirescope::parse_dns(udp->data);if(result){const std::size_t estimate=estimate_dns_bytes(*result.message);c.dns.push_back({udp->src,udp->dst,*result.message});c.dns_estimated_bytes.push_back(estimate);c.dns_retained_bytes=estimate>std::numeric_limits<std::size_t>::max()-c.dns_retained_bytes?std::numeric_limits<std::size_t>::max():c.dns_retained_bytes+estimate;while(c.dns.size()>max_cli_dns_observations||c.dns_retained_bytes>max_cli_dns_bytes){c.dns.pop_front();c.dns_retained_bytes-=std::min(c.dns_retained_bytes,c.dns_estimated_bytes.front());c.dns_estimated_bytes.pop_front();if(c.dns_evicted!=UINT64_MAX)++c.dns_evicted;}}}}}
+  c.wire_bytes=raw.wire_length>UINT64_MAX-c.wire_bytes?UINT64_MAX:c.wire_bytes+raw.wire_length;if(c.max_history_packets>0U){c.packets.push_back(row);if(c.packets.size()>c.max_history_packets){c.packets.pop_front();++c.packet_history_evicted;}}else if(c.packet_history_omitted!=UINT64_MAX)++c.packet_history_omitted;if(!c.quiet)print_packet(row,summary);return true;}
 std::string json_escape(std::string_view s){std::string r="\"";for(char ch:s){const auto c=static_cast<unsigned char>(ch);switch(c){case '"':r+="\\\"";break;case '\\':r+="\\\\";break;case '\n':r+="\\n";break;case '\r':r+="\\r";break;case '\t':r+="\\t";break;default:if(c<0x20)r+=' ';else r+=static_cast<char>(c);}}r+='"';return r;}
 std::string csv_escape(std::string_view s){std::string r="\"";for(char c:s){if(c=='"')r+="\"\"";else r+=c;}r+='"';return r;}
 std::string hex_bytes(std::span<const std::uint8_t> bytes){constexpr char digits[]="0123456789abcdef";std::string result;result.reserve(bytes.size()*2U);for(const auto byte:bytes){result+=digits[(byte>>4U)&0x0fU];result+=digits[byte&0x0fU];}return result;}
@@ -169,7 +196,22 @@ void export_json(const std::string& path, const Context& c,
         f << ']';
     };
 
-    f << "{\n  \"packets\": [\n";
+    f << "{\n  \"capture_summary\": {\"packets_analyzed\":" << c.count
+      << ",\"wire_bytes_analyzed\":" << c.wire_bytes
+      << ",\"packet_summaries_retained\":" << c.packets.size()
+      << ",\"packet_summaries_evicted\":" << c.packet_history_evicted
+      << ",\"packet_summaries_not_retained\":" << c.packet_history_omitted
+      << ",\"packet_history_complete\":"
+      << (c.packet_history_evicted == 0U && c.packet_history_omitted == 0U
+            ? "true" : "false")
+      << ",\"dns_observations_retained\":" << c.dns.size()
+      << ",\"dns_estimated_bytes_retained\":" << c.dns_retained_bytes
+      << ",\"dns_history_complete\":" << (c.dns_evicted == 0U ? "true" : "false")
+      << ",\"dns_observations_evicted\":" << c.dns_evicted
+      << ",\"tcp_connection_history_evicted\":" << c.tracker.history_evicted_count()
+      << ",\"tcp_stream_history_evicted\":" << c.reassembler.history_evicted_count()
+      << ",\"tcp_active_flows_not_tracked\":" << c.tracker.active_limit_rejected_count()
+      << "},\n  \"packets\": [\n";
     for (std::size_t i = 0; i < c.packets.size(); ++i) {
         const auto& p = c.packets[i];
         f << "    {\"number\":" << p.number
@@ -393,7 +435,7 @@ void export_csv(const std::string& path, const Context& context) {
     }
 }
 }
-int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv,o,err)){std::cerr<<"Error: "<<err<<"\n\n";usage(argv[0]);return 2;}if(o.help){usage(argv[0]);return 0;}if(o.list_interfaces){for(const auto&i:wirescope::list_interfaces())std::cout<<i<<'\n';return 0;}Context c;c.timeout_us=o.timeout_us;c.quiet=o.quiet;if(!o.filter.empty()) {
+int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv,o,err)){std::cerr<<"Error: "<<err<<"\n\n";usage(argv[0]);return 2;}if(o.help){usage(argv[0]);return 0;}if(o.list_interfaces){for(const auto&i:wirescope::list_interfaces())std::cout<<i<<'\n';return 0;}Context c;c.timeout_us=o.timeout_us;c.quiet=o.quiet;c.max_history_packets=o.max_history_packets;if(!o.filter.empty()) {
 #ifdef WIRESCOPE_HAS_LIBPCAP
  if(!c.filter.compile_bpf(o.filter,err)){std::cerr<<"Filter error: "<<err<<'\n';return 2;}
 #else
@@ -427,11 +469,21 @@ int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv
    std::cerr << "Capture error: " << err << '\n';
    return 1;
   }
+  std::cout << "Capture history: " << c.packets.size() << " packet summaries retained of "
+            << c.count << " analyzed; " << c.packet_history_evicted
+            << " older summaries evicted, " << c.packet_history_omitted
+            << " not retained. TCP: " << c.tracker.active_size() << " active / "
+            << c.tracker.size() << " retained connections; "
+            << c.tracker.history_evicted_count() << " connection summaries evicted, "
+            << c.tracker.active_limit_rejected_count() << " flows not tracked at active cap; "
+            << c.dns.size() << " DNS observations retained, " << c.dns_evicted
+            << " evicted (estimated " << c.dns_retained_bytes << " bytes).\n";
   if (live_mode && live_diagnostic.category != wirescope::CaptureErrorCategory::None) {
    std::cerr << "Capture warning: " << wirescope::format_capture_diagnostic(live_diagnostic) << '\n';
   }
-  if (!c.packets.empty()) {
-   (void)c.tracker.expire_idle(c.packets.back().timestamp, c.timeout_us);
+   if (c.has_timestamp) {
+    (void)c.tracker.expire_idle(c.latest_timestamp, c.timeout_us);
+    static_cast<void>(c.reassembler.expire_idle(c.latest_timestamp, c.timeout_us));
   }
   auto analysis = analyze_streams(c);
   print_report(c, analysis);
