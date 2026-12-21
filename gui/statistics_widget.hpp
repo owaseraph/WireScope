@@ -6,6 +6,7 @@
 
 class QLabel;
 class QTableWidget;
+class QTabWidget;
 class TrafficChartWidget;
 
 class StatisticsWidget final : public QWidget {
@@ -21,5 +22,9 @@ private:
     QLabel* throughput_value_{};
     QTableWidget* protocol_table_{};
     QTableWidget* conversation_table_{};
+    QTableWidget* wireless_frame_table_{};
+    QTableWidget* wireless_bssid_table_{};
+    QLabel* wireless_status_label_{};
+    QTabWidget* detail_tabs_{};
     TrafficChartWidget* chart_{};
 };
