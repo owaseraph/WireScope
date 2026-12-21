@@ -1,3 +1,4 @@
+#include "wirescope/decoder.hpp"
 #include "wirescope/pcap_io.hpp"
 
 #include <algorithm>
@@ -14,6 +15,8 @@
 #include <net/if_arp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -25,6 +28,7 @@ struct ReceiveStep {
     std::uint16_t hardware_type{ARPHRD_ETHER};
     std::uint16_t protocol{htons(ETH_P_IP)};
     std::uint8_t fill{0x5aU};
+    std::vector<std::uint8_t> bytes;
 };
 
 ReceiveStep received(ssize_t result) {
@@ -95,6 +99,46 @@ void test_unsupported_hardware_is_retained() {
     }, [] { return false; }, error);
     assert(ok && error.empty());
     assert_closed_once();
+}
+
+void test_wireless_hardware_types_reach_shared_decoder() {
+    const std::vector<std::uint8_t> ack_frame{
+        0xd4U, 0U, 0U, 0U, 0x02U, 0U, 0U, 0U, 0U, 1U};
+    std::vector<std::uint8_t> radiotap_ack{0U, 0U, 8U, 0U, 0U, 0U, 0U, 0U};
+    radiotap_ack.insert(radiotap_ack.end(), ack_frame.begin(), ack_frame.end());
+
+    for (const auto& [hardware_type, frame_bytes, expected_encapsulation] : {
+             std::tuple{static_cast<std::uint16_t>(ARPHRD_IEEE80211), ack_frame,
+                        wirescope::WirelessEncapsulation::RawIeee80211},
+             std::tuple{static_cast<std::uint16_t>(ARPHRD_IEEE80211_RADIOTAP), radiotap_ack,
+                        wirescope::WirelessEncapsulation::Radiotap}}) {
+        reset();
+        auto step = received(static_cast<ssize_t>(frame_bytes.size()));
+        step.hardware_type = hardware_type;
+        step.protocol = htons(ETH_P_IP); // Must not override the hardware framing namespace.
+        step.bytes = frame_bytes;
+        state.receives.push_back(std::move(step));
+
+        bool decoded = false;
+        std::string error;
+        const bool ok = wirescope::capture_live("monitor0", false,
+            [&](const wirescope::CapturedPacket& packet) {
+                const auto* linux_hardware = std::get_if<wirescope::LinuxHardwareType>(
+                    &packet.link_type.framing);
+                assert(linux_hardware != nullptr && linux_hardware->value == hardware_type);
+                assert(packet.link_type.linux_protocol.value == ETH_P_IP);
+                const auto summary = wirescope::decode_packet(
+                    packet.link_type, packet.bytes, packet.wire_length);
+                assert(summary.wireless.has_value());
+                assert(summary.wireless->encapsulation == expected_encapsulation);
+                assert(summary.wireless->ieee80211->status ==
+                       wirescope::Ieee80211ParseStatus::Ok);
+                decoded = true;
+                return false;
+            }, [] { return false; }, error);
+        assert(ok && error.empty() && decoded);
+        assert_closed_once();
+    }
 }
 
 void test_stop_and_handler_false_close_socket() {
@@ -268,7 +312,13 @@ extern "C" ssize_t __wrap_recvfrom(int, void* buffer, size_t length, int flags,
         errno = step.error;
         return -1;
     }
-    std::memset(buffer, step.fill, std::min(length, static_cast<std::size_t>(step.result)));
+    const auto copy_length = std::min(length, static_cast<std::size_t>(step.result));
+    if (step.bytes.empty()) {
+        std::memset(buffer, step.fill, copy_length);
+    } else {
+        assert(copy_length <= step.bytes.size());
+        std::memcpy(buffer, step.bytes.data(), copy_length);
+    }
     auto* packet_address = reinterpret_cast<sockaddr_ll*>(address);
     *packet_address = sockaddr_ll{};
     packet_address->sll_family = step.family;
@@ -286,6 +336,7 @@ extern "C" unsigned int __wrap_if_nametoindex(const char*) { return state.interf
 int main() {
     test_frame_bytes_lengths_and_network_order();
     test_unsupported_hardware_is_retained();
+    test_wireless_hardware_types_reach_shared_decoder();
     test_stop_and_handler_false_close_socket();
     test_receive_retry_and_error();
     test_invalid_sockaddr_metadata();

@@ -694,6 +694,12 @@ PacketSummary decode_packet(LinkType link_type, std::span<const std::uint8_t> by
         summary.parse_error = "unsupported PCAP link type " + std::to_string(pcap->value);
     } else {
         const auto hardware = std::get<LinuxHardwareType>(link_type.framing);
+        if (hardware == linux_ieee80211_hardware_type) {
+            return decode_wireless(bytes, wire_length, WirelessEncapsulation::RawIeee80211);
+        }
+        if (hardware == linux_ieee80211_radiotap_hardware_type) {
+            return decode_wireless(bytes, wire_length, WirelessEncapsulation::Radiotap);
+        }
         summary.parse_error = "unsupported Linux hardware type " + std::to_string(hardware.value);
     }
     return summary;

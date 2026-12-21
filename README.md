@@ -183,7 +183,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 - `CapturedPacket` carries a distinct PCAP link type or Linux hardware type, plus Linux `sll_protocol` separately. Linux live capture obtains both from `sockaddr_ll`; the namespaces are not interchangeable.
 - Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
 - Live AF_PACKET receive uses a 256 KiB buffer and preserves wire length separately if a larger packet is truncated. Timeout setup failures are reported, and RAII closes the socket on every exit.
-- Offline Radiotap and raw IEEE 802.11 frames are routed through the shared decoder and shown in CLI/GUI packet details. Available Radiotap channel frequency and signal strength are interpreted, and its FCS-present flag is honored. Other Radiotap values, raw-802.11 PCAP FCS metadata, several 802.11 control subtypes, wireless statistics and Linux monitor-interface capture are not implemented.
+- Offline Radiotap and raw IEEE 802.11 frames are routed through the shared decoder and shown in CLI/GUI packet details. Linux hardware types 801 (raw 802.11) and 803 (Radiotap) also route when reported by AF_PACKET. Available Radiotap channel frequency and signal strength are interpreted, and its FCS-present flag is honored. Physical monitor-interface capture has not been verified; no interface mode or channel is changed. Other Radiotap values, raw-802.11 PCAP FCS metadata, several 802.11 control subtypes and wireless statistics are not implemented.
 - The built-in reader rejects capture records larger than 64 MiB.
 - The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. Its IP/transport filters do not match wireless frames. Ethernet-compiled libpcap BPF filters skip wireless packets with a warning. Live capture filtering is evaluated in user space.
 - TCP stream reconstruction cannot recover bytes sent before capture began. It retains directional streams independently and does not combine application requests and responses into a single transaction.
@@ -195,7 +195,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Planned features
 
-The next planned milestone is Linux monitor-interface routing for Radiotap and raw 802.11 frames, followed by broader Radiotap metadata and wireless statistics. Live capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
+The next planned milestone is physical validation of the existing wireless capture route on already configured monitor interfaces, then broader Radiotap metadata and wireless statistics. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
 
 ## Project layout
 
