@@ -22,7 +22,7 @@ Check the current GitHub head before starting a task; branch and commit names in
 
 ## Phase 1 — Wi-Fi capture and datalink-aware architecture
 
-**Status: In progress — offline PCAP routing, shared representation, CLI/GUI details, and explicit Linux ARPHRD 801/803 routing implemented; physical monitor-interface verification, broader metadata and wireless statistics remain**
+**Status: In progress — offline PCAP routing, shared representation, CLI/GUI details, explicit Linux ARPHRD 801/803 routing, and structured live-capture diagnostics implemented; physical monitor-interface verification, broader metadata and wireless statistics remain**
 **Suggested branch:** `feat/wifi-monitor-mode`
 
 ### Goal
@@ -38,7 +38,8 @@ Add wireless packet capture from a monitor-mode interface without breaking exist
 5. ~~Integrate parsed Radiotap metadata and IEEE 802.11 decoding through shared core APIs.~~ Offline PCAP types 105 and 127 and Linux hardware types 801 and 803 are represented in the shared packet summary; channel frequency and signal strength are read when present. Physical monitor-interface validation and broader Radiotap interpretation remain planned.
 6. ~~Route Linux hardware types 801 (raw 802.11) and 803 (Radiotap) from AF_PACKET into the shared wireless decoder without changing interface configuration.~~ Implemented with syscall-wrapper coverage; validate on a physically configured monitor interface before claiming hardware support. Improve processing performance: live capture ingestion still runs on the GUI thread after queued packet delivery.
 7. ~~Add deterministic synthetic parser and routing tests that need no hardware or privileges, followed by fixture-based regression checks and CLI/Qt-enabled build verification.~~ Implemented for offline PCAP and Linux hardware routes with a synthetic Radiotap beacon fixture, syscall-wrapper capture routing coverage, and Ethernet regression coverage.
-8. Update documentation only to describe behavior implemented and verified. Keep implemented features, current limitations, and planned work clearly separated.
+8. ~~Detect live-capture readiness and report useful failures through shared diagnostics.~~ Implemented using the actual AF_PACKET creation, interface-state, bind, configuration and receive operations. CLI and GUI use the shared diagnostic model/formatter; raw socket permission failures explain CAP_NET_RAW and display an executable-specific remediation command. No automatic capability or interface changes occur.
+9. Update documentation only to describe behavior implemented and verified. Keep implemented features, current limitations, and planned work clearly separated.
 
 ### Offline wireless integration milestone
 
@@ -95,6 +96,16 @@ The Radiotap integration interprets only channel frequency, dBm signal and the F
 - Preserve raw PCAP network-field metadata while routing by the base 16-bit LinkType.
 - Preserve true AF_PACKET wire length when the fixed receive buffer truncates captured bytes.
 - Make live socket cleanup and timeout setup reliable, with deterministic syscall-wrapped tests that require no packet socket privileges.
+
+### Live-capture permission and socket diagnostics milestone
+
+**Status: Implemented — structured capture diagnostics use actual Linux operation results and are shared by the CLI and GUI.**
+
+- The one capture setup path is also the live-capture preflight; no redundant permission-only socket probe is made.
+- Retain errno and distinguish raw-socket permission denial, unsupported AF_PACKET, invalid/unavailable/down interfaces, unsupported hardware type, bind/configuration/receive failure, and unexpected socket termination.
+- Show an executable-specific `sudo setcap cap_net_raw+ep` command only after the kernel denies raw socket creation. Never execute it or start WireScope elevated; executable replacement may remove the capability.
+- Preserve unsupported hardware packets and report them as nonfatal unsupported-link diagnostics.
+- Verify failures with deterministic syscall wrappers and keep offline PCAP analysis independent of raw-socket permission.
 
 ## Phase 4 — Further protocol coverage
 

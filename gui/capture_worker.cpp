@@ -2,6 +2,7 @@
 
 #include "wirescope/pcap_io.hpp"
 
+#include <QCoreApplication>
 #include <QString>
 
 #include <utility>
@@ -15,6 +16,7 @@ void CaptureWorker::requestStop() noexcept {
 
 void CaptureWorker::run() {
     std::string error;
+    wirescope::CaptureDiagnostic diagnostic;
     const auto handler = [this](const wirescope::CapturedPacket& packet) {
         if (stop_requested_.load(std::memory_order_relaxed)) return false;
         const auto size = static_cast<qsizetype>(packet.bytes.size());
@@ -39,9 +41,15 @@ void CaptureWorker::run() {
         success = wirescope::capture_live(
             source_, promiscuous_, handler,
             [this] { return stop_requested_.load(std::memory_order_relaxed); },
-            error
+            diagnostic
         );
     }
 
-    emit captureCompleted(success ? QString{} : QString::fromStdString(error));
+    if (mode_ == Mode::OfflineFile) {
+        emit captureCompleted(success ? QString{} : QString::fromStdString(error), !success);
+        return;
+    }
+    const auto message = wirescope::format_capture_diagnostic(
+        diagnostic, QCoreApplication::applicationFilePath().toStdString());
+    emit captureCompleted(QString::fromStdString(message), diagnostic.fatal);
 }

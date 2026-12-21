@@ -399,8 +399,8 @@ void MainWindow::openCapture() {
     connect(worker_, &CaptureWorker::packetCaptured, this, [this](const QByteArray& bytes, quint64 timestamp, quint32 wireLength, quint32 linkTypeValue, quint8 linkTypeNamespace, quint16 linuxPacketProtocol) {
         handlePacket(bytes, timestamp, wireLength, linkTypeValue, linkTypeNamespace, linuxPacketProtocol);
     });
-    connect(worker_, &CaptureWorker::captureCompleted, this, [this](const QString& error) {
-        handleCaptureFinished(error);
+    connect(worker_, &CaptureWorker::captureCompleted, this, [this](const QString& error, bool fatal) {
+        handleCaptureFinished(error, fatal);
     });
     connect(worker_, &QThread::finished, this, [this] { handleWorkerStopped(); });
     setCaptureRunning(true);
@@ -426,8 +426,8 @@ void MainWindow::startLiveCapture() {
     connect(worker_, &CaptureWorker::packetCaptured, this, [this](const QByteArray& bytes, quint64 timestamp, quint32 wireLength, quint32 linkTypeValue, quint8 linkTypeNamespace, quint16 linuxPacketProtocol) {
         handlePacket(bytes, timestamp, wireLength, linkTypeValue, linkTypeNamespace, linuxPacketProtocol);
     });
-    connect(worker_, &CaptureWorker::captureCompleted, this, [this](const QString& error) {
-        handleCaptureFinished(error);
+    connect(worker_, &CaptureWorker::captureCompleted, this, [this](const QString& error, bool fatal) {
+        handleCaptureFinished(error, fatal);
     });
     connect(worker_, &QThread::finished, this, [this] { handleWorkerStopped(); });
     setCaptureRunning(true);
@@ -491,9 +491,10 @@ void MainWindow::handlePacket(const QByteArray& bytes, quint64 timestampUs, quin
     byte_count_label_->setText(tr("%1 bytes").arg(static_cast<qulonglong>(engine_.total_wire_bytes())));
 }
 
-void MainWindow::handleCaptureFinished(const QString& errorMessage) {
+void MainWindow::handleCaptureFinished(const QString& errorMessage, bool fatal) {
     if (!errorMessage.isEmpty()) {
-        statusBar()->showMessage(tr("Capture error: %1").arg(errorMessage));
+        statusBar()->showMessage(tr("Capture %1: %2").arg(fatal ? tr("error") : tr("warning"), errorMessage));
+        if (fatal) QMessageBox::critical(this, tr("Capture could not be completed"), errorMessage);
     } else {
         statusBar()->showMessage(tr("Capture complete — %1 packets analyzed.").arg(static_cast<qulonglong>(engine_.packets().size())));
     }

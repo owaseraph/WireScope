@@ -73,13 +73,15 @@ WireScope does not decrypt TLS traffic. HTTP body framing and byte counts are re
 sudo pacman -S --needed base-devel cmake libpcap qt6-base
 ```
 
-Live capture generally requires root or `CAP_NET_RAW`. For example, to grant the built executable raw-packet capability:
+When live capture starts, WireScope checks the actual AF_PACKET socket and interface operations and reports whether the kernel denied permission, the interface is unavailable/down, AF_PACKET is unsupported, or socket setup/receive failed. Offline PCAP analysis does not need raw-socket privileges.
+
+Live capture requires `CAP_NET_RAW` in the environment running WireScope. For a trusted executable, an administrator can grant the targeted capability:
 
 ```bash
-sudo setcap cap_net_raw+ep ./build/wirescope-gui
+sudo setcap cap_net_raw+ep ./build/wirescope
 ```
 
-Use only on a binary you trust. Alternatively, run live capture with `sudo`.
+Use the exact executable path reported by WireScope; for the GUI, use the `wirescope-gui` executable instead. Rebuilding or replacing the executable removes its file capability, so apply it again when needed. Containers and security policies may still block raw sockets. WireScope only explains the required change; it never runs `sudo`, changes capabilities, or starts itself as root.
 
 ## Prebuilt executable
 
@@ -136,8 +138,8 @@ List interfaces and start live capture:
 
 ```bash
 ./build/wirescope --list-interfaces
-sudo ./build/wirescope --interface lo
-sudo ./build/wirescope --interface enp3s0 --promiscuous --filter "tcp port 443"
+./build/wirescope --interface lo
+./build/wirescope --interface enp3s0 --promiscuous --filter "tcp port 443"
 ```
 
 Set TCP idle timeout:
@@ -181,7 +183,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 - The offline reader preserves classic PCAP network fields; the low 16-bit LinkType selects decoding while upper metadata bits remain preserved. Ethernet, raw IEEE 802.11 (105), and Radiotap (127) PCAP types are decoded. Other types are retained and marked unsupported. PCAPNG remains unsupported.
 - `CapturedPacket` carries a distinct PCAP link type or Linux hardware type, plus Linux `sll_protocol` separately. Linux live capture obtains both from `sockaddr_ll`; the namespaces are not interchangeable.
-- Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
+- Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Startup diagnostics preserve the failing operation and errno, distinguish permission/interface/socket failures, and provide targeted remediation. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
 - Live AF_PACKET receive uses a 256 KiB buffer and preserves wire length separately if a larger packet is truncated. Timeout setup failures are reported, and RAII closes the socket on every exit.
 - Offline Radiotap and raw IEEE 802.11 frames are routed through the shared decoder and shown in CLI/GUI packet details. Linux hardware types 801 (raw 802.11) and 803 (Radiotap) also route when reported by AF_PACKET. Available Radiotap channel frequency and signal strength are interpreted, and its FCS-present flag is honored. Physical monitor-interface capture has not been verified; no interface mode or channel is changed. Other Radiotap values, raw-802.11 PCAP FCS metadata, several 802.11 control subtypes and wireless statistics are not implemented.
 - The built-in reader rejects capture records larger than 64 MiB.

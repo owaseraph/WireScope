@@ -63,7 +63,9 @@ Protocol tree   Hex/ASCII    Application metadata
 - Select a listed Linux network interface.
 - Toggle promiscuous capture where supported.
 - Start and stop live capture.
-- Display capture state and errors.
+- On start, use the actual AF_PACKET socket setup as the preflight; do not make a separate permission probe. Display structured permission, interface, link-layer, socket-setup and receive diagnostics with errno and actionable remediation where available.
+- For raw-socket permission denial, explain the `CAP_NET_RAW` requirement and show `sudo setcap cap_net_raw+ep` with the exact running executable path. Explain that rebuilding may remove the file capability and that container/security policy can still block capture. Never run the command or elevate the application automatically.
+- Keep offline PCAP opening available when live capture permission is unavailable.
 - Capture reads run in a worker thread. Each captured packet is delivered to the GUI thread, where `AnalysisEngine` ingestion, decoding, and analysis currently run. High-rate capture can therefore affect GUI responsiveness.
 
 ### Packet table
@@ -159,7 +161,10 @@ The UI must handle these states explicitly:
 - Empty capture: show zero packets without errors.
 - Unsupported PCAP datalink: retain packets and explain the numeric link type that is not decoded. Unsupported PCAP format: explain what is unsupported.
 - Interface disappeared or is unavailable: show the capture error and allow refresh/retry.
-- Permission denied: explain that live packet capture requires the appropriate Linux capability/privilege; do not automatically relaunch with elevated privileges.
+- Invalid interface or administratively down interface: identify the selected interface and explain how to refresh/select it or bring it up through the system's network manager.
+- Unsupported AF_PACKET environment, socket creation/bind/configuration failure, receive failure or unexpected socket termination: identify the operation and preserve its errno when available.
+- Permission denied: distinguish raw-socket permission from bind/promiscuous permission. For raw-socket denial, explain `CAP_NET_RAW` and show an executable-specific capability command; do not automatically change privileges.
+- Unsupported Linux hardware type: retain and show captured packets with an explicit unsupported-link diagnostic rather than decoding them as Ethernet.
 - Invalid display filter: show the parser error without clearing the packet list.
 - Malformed packet or protocol message: preserve the packet and show a decode/parse warning.
 - Capture stopped: preserve the captured data and statistics.
@@ -169,7 +174,7 @@ The UI must handle these states explicitly:
 
 **Partially implemented.** Offline classic PCAP LinkTypes 105 and 127 route through the shared raw 802.11 and Radiotap-aware decoders. AF_PACKET packets reporting Linux hardware types 801 or 803 use the same shared route. Packet details show supported frame type/subtype, address roles, SSID, channel frequency and signal strength. Physical monitor-interface capture has not been verified, and wireless statistics remain planned.
 
-The remaining sequence is to verify the existing route on an already configured monitor interface, expand supported Radiotap metadata and add wireless statistics. Existing Ethernet and wireless decoders remain separate. Synthetic parser and PCAP tests require no radio hardware or privileges.
+The remaining sequence is to verify the existing route on an already configured monitor interface, expand supported Radiotap metadata and add wireless statistics. Live-capture startup diagnostics are shared with Ethernet capture and do not change interface configuration. Existing Ethernet and wireless decoders remain separate. Synthetic parser and PCAP tests require no radio hardware or privileges.
 
 ```text
 Choose an existing monitor-mode interface

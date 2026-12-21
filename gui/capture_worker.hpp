@@ -20,7 +20,7 @@ signals:
     void packetCaptured(QByteArray bytes, quint64 timestampUs, quint32 wireLength,
                         quint32 linkTypeValue, quint8 linkTypeNamespace,
                         quint16 linuxPacketProtocol);
-    void captureCompleted(QString errorMessage);
+    void captureCompleted(QString diagnosticMessage, bool fatal);
 
 protected:
     void run() override;
