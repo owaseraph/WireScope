@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -43,6 +44,28 @@ struct ApplicationStreamAnalysis {
     std::optional<TlsClientHello> tls_client_hello;
 };
 
+struct WirelessFrameCount {
+    Ieee80211FrameType type{Ieee80211FrameType::Management};
+    std::uint8_t subtype{};
+    std::uint64_t packets{};
+};
+
+struct WirelessBssidStatistics {
+    MacAddress bssid{};
+    std::uint64_t packets{};
+    std::vector<std::vector<std::uint8_t>> observed_ssids;
+    std::map<std::uint16_t, std::uint64_t> channel_frequency_counts;
+    std::uint64_t signal_samples{};
+    std::optional<std::int8_t> minimum_signal_dbm;
+    std::optional<std::int8_t> maximum_signal_dbm;
+    std::optional<double> mean_signal_dbm;
+};
+
+struct WirelessStatistics {
+    std::vector<WirelessFrameCount> frame_counts;
+    std::vector<WirelessBssidStatistics> bssids;
+};
+
 class AnalysisEngine {
 public:
     explicit AnalysisEngine(std::uint64_t tcp_idle_timeout_us = 300'000'000U);
@@ -63,6 +86,9 @@ public:
     [[nodiscard]] const TcpStreamReassembler& tcp_streams() const noexcept;
     [[nodiscard]] const std::vector<DnsObservation>& dns_messages() const noexcept;
     [[nodiscard]] std::vector<ApplicationStreamAnalysis> application_streams() const;
+    // Returns a cached aggregate, updated as packets are ingested. The reference
+    // remains valid until the next ingest() or clear() call.
+    [[nodiscard]] const WirelessStatistics& wireless_statistics() const;
 
     [[nodiscard]] std::uint64_t total_wire_bytes() const noexcept;
     [[nodiscard]] std::uint64_t protocol_packet_count(const std::string& protocol) const noexcept;
@@ -75,6 +101,11 @@ private:
     std::vector<DnsObservation> dns_messages_;
     TcpConnectionTracker tcp_tracker_;
     TcpStreamReassembler tcp_reassembler_;
+    mutable WirelessStatistics wireless_statistics_cache_;
+    mutable bool wireless_statistics_cache_valid_{};
+    mutable std::map<std::pair<std::uint8_t, std::uint8_t>, std::size_t>
+        wireless_frame_count_indices_;
+    mutable std::map<MacAddress, std::size_t> wireless_bssid_indices_;
 };
 
 // Display-filter subset also used by the GUI. Terms are ANDed, as in the

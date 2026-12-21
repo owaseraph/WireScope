@@ -136,6 +136,25 @@ void test_control_frame_classification_and_roles() {
     assert(rts_frame.receiver == rts_frame.address1);
     assert(rts_frame.transmitter == rts_frame.address2);
     assert(!rts_frame.bssid.has_value());
+
+    Bytes ps_poll(16U, 0U);
+    ps_poll[0U] = 0xa4U;
+    put_address(ps_poll, 4U, 0x70U);
+    put_address(ps_poll, 10U, 0x80U);
+    const auto ps_poll_frame = wirescope::parse_ieee80211_frame(ps_poll);
+    assert(ps_poll_frame.status == Ieee80211ParseStatus::Ok);
+    assert(ps_poll_frame.subtype == 10U);
+    assert(ps_poll_frame.bssid == ps_poll_frame.address1);
+
+    for (const std::uint8_t subtype : std::array<std::uint8_t, 2>{14U, 15U}) {
+        Bytes cf_end(16U, 0U);
+        cf_end[0U] = static_cast<std::uint8_t>(subtype << 4U | 0x04U);
+        put_address(cf_end, 4U, 0x90U);
+        put_address(cf_end, 10U, 0xa0U);
+        const auto cf_end_frame = wirescope::parse_ieee80211_frame(cf_end);
+        assert(cf_end_frame.status == Ieee80211ParseStatus::Ok);
+        assert(cf_end_frame.bssid == cf_end_frame.address2);
+    }
 }
 
 void test_flags_and_invalid_or_truncated_frames() {

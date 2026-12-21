@@ -1,8 +1,11 @@
 #include "wirescope/analysis_engine.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <array>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +25,117 @@ void load_capture(const std::string& path, wirescope::AnalysisEngine& engine) {
         std::cerr << "Could not read fixture: " << path << ": " << error << '\n';
     }
     assert(ok);
+}
+
+wirescope::MacAddress test_bssid(std::uint8_t suffix) {
+    return {0x02U, 0U, 0U, 0U, 0U, suffix};
+}
+
+std::vector<std::uint8_t> make_beacon(
+    const wirescope::MacAddress& bssid,
+    std::optional<std::vector<std::uint8_t>> ssid = std::nullopt) {
+    constexpr wirescope::MacAddress broadcast{0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU};
+    std::vector<std::uint8_t> frame{0x80U, 0U, 0U, 0U};
+    frame.insert(frame.end(), broadcast.begin(), broadcast.end());
+    frame.insert(frame.end(), bssid.begin(), bssid.end());
+    frame.insert(frame.end(), bssid.begin(), bssid.end());
+    frame.insert(frame.end(), 14U, 0U); // Sequence control and fixed beacon fields.
+    if (ssid) {
+        frame.push_back(0U);
+        frame.push_back(static_cast<std::uint8_t>(ssid->size()));
+        frame.insert(frame.end(), ssid->begin(), ssid->end());
+    }
+    return frame;
+}
+
+std::vector<std::uint8_t> make_data_frame(
+    bool to_ds, bool from_ds, const wirescope::MacAddress& bssid) {
+    std::vector<std::uint8_t> frame{
+        0x08U,
+        static_cast<std::uint8_t>((to_ds ? 0x01U : 0U) | (from_ds ? 0x02U : 0U)),
+        0U, 0U
+    };
+    const auto station = test_bssid(0xe0U);
+    const auto destination = test_bssid(0xe1U);
+    if (to_ds && from_ds) {
+        frame.insert(frame.end(), station.begin(), station.end());
+        frame.insert(frame.end(), destination.begin(), destination.end());
+        frame.insert(frame.end(), station.begin(), station.end());
+    } else if (to_ds) {
+        frame.insert(frame.end(), bssid.begin(), bssid.end());
+        frame.insert(frame.end(), station.begin(), station.end());
+        frame.insert(frame.end(), destination.begin(), destination.end());
+    } else if (from_ds) {
+        frame.insert(frame.end(), station.begin(), station.end());
+        frame.insert(frame.end(), bssid.begin(), bssid.end());
+        frame.insert(frame.end(), destination.begin(), destination.end());
+    } else {
+        frame.insert(frame.end(), station.begin(), station.end());
+        frame.insert(frame.end(), destination.begin(), destination.end());
+        frame.insert(frame.end(), bssid.begin(), bssid.end());
+    }
+    frame.insert(frame.end(), 2U, 0U);
+    if (to_ds && from_ds) frame.insert(frame.end(), 6U, 0x33U);
+    return frame;
+}
+
+std::vector<std::uint8_t> make_radiotap(
+    const std::vector<std::uint8_t>& frame,
+    std::optional<std::uint16_t> frequency,
+    std::optional<std::int8_t> signal) {
+    const std::uint32_t present = (frequency ? (1U << 3U) : 0U) |
+                                  (signal ? (1U << 5U) : 0U);
+    std::vector<std::uint8_t> bytes{0U, 0U, 0U, 0U,
+        static_cast<std::uint8_t>(present),
+        static_cast<std::uint8_t>(present >> 8U),
+        static_cast<std::uint8_t>(present >> 16U),
+        static_cast<std::uint8_t>(present >> 24U)};
+    if (frequency) {
+        bytes.push_back(static_cast<std::uint8_t>(*frequency));
+        bytes.push_back(static_cast<std::uint8_t>(*frequency >> 8U));
+        bytes.insert(bytes.end(), {0xa0U, 0U});
+    }
+    if (signal) bytes.push_back(static_cast<std::uint8_t>(*signal));
+    bytes[2U] = static_cast<std::uint8_t>(bytes.size());
+    bytes[3U] = 0U;
+    bytes.insert(bytes.end(), frame.begin(), frame.end());
+    return bytes;
+}
+
+std::vector<std::uint8_t> make_control(
+    std::uint8_t subtype, const wirescope::MacAddress& address1,
+    const wirescope::MacAddress& address2) {
+    std::vector<std::uint8_t> frame(16U, 0U);
+    const auto control = static_cast<std::uint8_t>(
+        (static_cast<unsigned int>(subtype) << 4U) | 0x04U);
+    frame[0U] = control;
+    std::copy(address1.begin(), address1.end(), frame.begin() + 4);
+    std::copy(address2.begin(), address2.end(), frame.begin() + 10);
+    return frame;
+}
+
+std::vector<std::uint8_t> make_wildcard_probe_request() {
+    constexpr wirescope::MacAddress broadcast{
+        0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU};
+    const auto station = test_bssid(0xd0U);
+    std::vector<std::uint8_t> frame{0x40U, 0U, 0U, 0U};
+    frame.insert(frame.end(), broadcast.begin(), broadcast.end());
+    frame.insert(frame.end(), station.begin(), station.end());
+    frame.insert(frame.end(), broadcast.begin(), broadcast.end());
+    frame.insert(frame.end(), 2U, 0U); // Sequence control; probe requests have no fixed body.
+    frame.insert(frame.end(), {0U, 0U}); // Hidden SSID IE.
+    return frame;
+}
+
+void ingest_wireless(
+    wirescope::AnalysisEngine& engine,
+    std::vector<std::uint8_t> bytes,
+    std::uint32_t link_type = 105U) {
+    wirescope::CapturedPacket packet;
+    packet.link_type = wirescope::pcap_link_type(link_type);
+    packet.wire_length = static_cast<std::uint32_t>(bytes.size());
+    packet.bytes = std::move(bytes);
+    assert(engine.ingest(std::move(packet)));
 }
 
 void test_dns_capture() {
@@ -319,6 +433,148 @@ void test_raw_wireless_data_reaches_network_analysis() {
     assert(malformed.decoded.wireless->ieee80211->status ==
            wirescope::Ieee80211ParseStatus::Ok);
     assert(malformed.decoded.parse_error == "IEEE 802.11 data: truncated LLC/SNAP header");
+
+    const auto wireless_statistics = engine.wireless_statistics();
+    assert(wireless_statistics.bssids.size() == 1U);
+    assert(wireless_statistics.bssids.front().packets == 6U);
+    assert(wireless_statistics.bssids.front().bssid ==
+           *beacon.decoded.wireless->ieee80211->bssid);
+    assert(wireless_statistics.bssids.front().observed_ssids ==
+           std::vector<std::vector<std::uint8_t>>({
+               {'W', 'i', 'r', 'e', 'S', 'c', 'o', 'p', 'e'}}));
+    assert(!wireless_statistics.bssids.front().mean_signal_dbm.has_value());
+    assert(!wireless_statistics.bssids.front().minimum_signal_dbm.has_value());
+    bool found_data_count = false;
+    for (const auto& count : wireless_statistics.frame_counts) {
+        if (count.type == wirescope::Ieee80211FrameType::Data && count.subtype == 0U) {
+            assert(count.packets == 5U);
+            found_data_count = true;
+        }
+    }
+    assert(found_data_count);
+    assert(engine.wireless_statistics().frame_counts.size() ==
+           wireless_statistics.frame_counts.size());
+
+    wirescope::AnalysisEngine empty_engine;
+    assert(empty_engine.wireless_statistics().frame_counts.empty());
+    assert(empty_engine.wireless_statistics().bssids.empty());
+
+    wirescope::AnalysisEngine radiotap_statistics_engine;
+    load_capture(std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-radiotap-demo.pcap",
+                 radiotap_statistics_engine);
+    const auto radiotap_statistics = radiotap_statistics_engine.wireless_statistics();
+    assert(radiotap_statistics.bssids.size() == 1U);
+    const auto& access_point = radiotap_statistics.bssids.front();
+    assert(access_point.packets == 1U);
+    assert(access_point.channel_frequency_counts.at(2412U) == 1U);
+    assert(access_point.minimum_signal_dbm == -42);
+    assert(access_point.maximum_signal_dbm == -42);
+    assert(access_point.mean_signal_dbm == -42.0);
+}
+
+void test_wireless_statistics_roles_metadata_and_limits() {
+    wirescope::AnalysisEngine engine;
+    const auto ap_one = test_bssid(1U);
+    const auto ap_two = test_bssid(2U);
+    const auto ap_three = test_bssid(3U);
+    const std::vector<std::uint8_t> binary_ssid{0x41U, 0U, 0xffU};
+    const std::vector<std::uint8_t> distinct_ssid{0x41U, 0U, 0xfeU};
+
+    ingest_wireless(engine, make_beacon(ap_one, binary_ssid));
+    assert(engine.wireless_statistics().bssids.front().packets == 1U);
+    ingest_wireless(engine, make_radiotap(make_beacon(ap_one, binary_ssid), 2412U, -40), 127U);
+    ingest_wireless(engine, make_radiotap(make_beacon(ap_one, distinct_ssid), 2437U, -30), 127U);
+    ingest_wireless(engine, make_radiotap(make_beacon(ap_one, std::vector<std::uint8_t>{}), 2412U,
+                                          std::nullopt), 127U);
+    ingest_wireless(engine, make_beacon(ap_two));
+    ingest_wireless(engine, make_radiotap(make_beacon(ap_two), 2462U, std::nullopt), 127U);
+
+    ingest_wireless(engine, make_data_frame(true, false, ap_one));
+    ingest_wireless(engine, make_data_frame(false, true, ap_two));
+    ingest_wireless(engine, make_data_frame(false, false, ap_two));
+    ingest_wireless(engine, make_data_frame(true, true, ap_three));
+    ingest_wireless(engine, make_control(10U, ap_three, test_bssid(0xc0U)));
+    ingest_wireless(engine, make_control(14U, test_bssid(0xc1U), ap_three));
+    ingest_wireless(engine, make_radiotap(make_beacon(ap_three), std::nullopt, 0), 127U);
+    ingest_wireless(engine, make_control(13U, test_bssid(0xc2U), test_bssid(0xc3U)));
+    ingest_wireless(engine, make_wildcard_probe_request());
+
+    auto malformed_ie = make_beacon(test_bssid(4U));
+    malformed_ie.insert(malformed_ie.end(), {0U, 4U, 'x'});
+    ingest_wireless(engine, std::move(malformed_ie));
+    ingest_wireless(engine, {0U, 0U, 7U, 0U, 0U, 0U, 0U, 0U}, 127U);
+
+    const auto statistics = engine.wireless_statistics();
+    assert(statistics.bssids.size() == 3U);
+    const auto find_bssid = [&statistics](const wirescope::MacAddress& address)
+        -> const wirescope::WirelessBssidStatistics& {
+        const auto found = std::find_if(statistics.bssids.begin(), statistics.bssids.end(),
+            [&address](const auto& entry) { return entry.bssid == address; });
+        assert(found != statistics.bssids.end());
+        return *found;
+    };
+
+    const auto& first_ap = find_bssid(ap_one);
+    assert(first_ap.packets == 5U); // Four beacons and a To DS data frame.
+    assert(first_ap.observed_ssids == std::vector<std::vector<std::uint8_t>>({
+        binary_ssid, distinct_ssid, {}}));
+    assert(first_ap.channel_frequency_counts.at(2412U) == 2U);
+    assert(first_ap.channel_frequency_counts.at(2437U) == 1U);
+    assert(first_ap.signal_samples == 2U);
+    assert(first_ap.minimum_signal_dbm == -40);
+    assert(first_ap.maximum_signal_dbm == -30);
+    assert(first_ap.mean_signal_dbm == -35.0);
+
+    const auto& second_ap = find_bssid(ap_two);
+    assert(second_ap.packets == 4U); // Two beacons and From DS/no DS data frames.
+    assert(second_ap.observed_ssids.empty());
+    assert(second_ap.channel_frequency_counts.at(2462U) == 1U);
+    assert(second_ap.signal_samples == 0U);
+    assert(!second_ap.minimum_signal_dbm && !second_ap.maximum_signal_dbm &&
+           !second_ap.mean_signal_dbm);
+
+    const auto& third_ap = find_bssid(ap_three);
+    assert(third_ap.packets == 3U); // PS-Poll, CF-End, and a signal-only beacon.
+    assert(third_ap.channel_frequency_counts.empty());
+    assert(third_ap.signal_samples == 1U);
+    assert(third_ap.minimum_signal_dbm == 0);
+    assert(third_ap.maximum_signal_dbm == 0);
+    assert(third_ap.mean_signal_dbm == 0.0);
+
+    const auto frame_count = [&statistics](wirescope::Ieee80211FrameType type,
+                                            std::uint8_t subtype) {
+        const auto found = std::find_if(statistics.frame_counts.begin(), statistics.frame_counts.end(),
+            [type, subtype](const auto& entry) {
+                return entry.type == type && entry.subtype == subtype;
+            });
+        return found == statistics.frame_counts.end() ? 0U : found->packets;
+    };
+    assert(frame_count(wirescope::Ieee80211FrameType::Management, 8U) == 7U);
+    assert(frame_count(wirescope::Ieee80211FrameType::Management, 4U) == 1U);
+    assert(frame_count(wirescope::Ieee80211FrameType::Data, 0U) == 4U);
+    assert(frame_count(wirescope::Ieee80211FrameType::Control, 10U) == 1U);
+    assert(frame_count(wirescope::Ieee80211FrameType::Control, 14U) == 1U);
+    assert(frame_count(wirescope::Ieee80211FrameType::Control, 13U) == 1U);
+
+    wirescope::AnalysisEngine malformed_only;
+    ingest_wireless(malformed_only, {0U, 0U});
+    auto malformed_management = make_beacon(test_bssid(5U));
+    malformed_management.insert(malformed_management.end(), {0U, 33U});
+    malformed_management.resize(malformed_management.size() + 33U, 'x');
+    ingest_wireless(malformed_only, std::move(malformed_management));
+    assert(malformed_only.packets().size() == 2U);
+    assert(malformed_only.wireless_statistics().frame_counts.empty());
+    assert(malformed_only.wireless_statistics().bssids.empty());
+
+    wirescope::AnalysisEngine many_bssids;
+    constexpr std::uint8_t bssid_count = 25U;
+    for (std::uint8_t index = 1U; index <= bssid_count; ++index)
+        ingest_wireless(many_bssids, make_beacon(test_bssid(index)));
+    const auto many_statistics = many_bssids.wireless_statistics();
+    assert(many_statistics.bssids.size() == bssid_count);
+    many_bssids.clear();
+    assert(many_bssids.wireless_statistics().frame_counts.empty());
+    assert(many_bssids.wireless_statistics().bssids.empty());
 }
 
 } // namespace
@@ -331,5 +587,6 @@ int main() {
     test_link_type_routing();
     test_wireless_radiotap_fixture_ingestion();
     test_raw_wireless_data_reaches_network_analysis();
+    test_wireless_statistics_roles_metadata_and_limits();
     std::cout << "Analysis engine tests passed.\n";
 }
