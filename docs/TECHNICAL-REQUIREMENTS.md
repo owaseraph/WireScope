@@ -38,6 +38,7 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 |---|---|
 | `include/wirescope/` | Public value types and API declarations |
 | `src/decoder.cpp` | Ethernet, VLAN, IPv4/IPv6 and transport decoding |
+| `src/radiotap_parser.cpp` | Standalone bounded Radiotap version 0 header and field-span parsing |
 | `src/tcp_tracker.cpp` | TCP connection state and counters |
 | `src/tcp_reassembler.cpp` | Directional TCP payload reconstruction |
 | `src/http_parser.cpp` | HTTP/1.x stream parsing |
@@ -58,6 +59,7 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Support little-endian and big-endian PCAP and microsecond/nanosecond timestamps.
 - On Linux, capture from a selected interface through `AF_PACKET` raw sockets and preserve the per-packet Linux hardware type reported by `sockaddr_ll`.
 - Enumerate interfaces and optionally request promiscuous mode.
+- Parse version 0 Radiotap headers independently, including extended present bitmaps, field alignment and bounds checks for standard fields with known layouts.
 - Decode Ethernet II, stacked 802.1Q/802.1ad VLAN tags, IPv4, IPv6, supported IPv6 extension headers, TCP and UDP.
 - Retain captured bytes and decoded metadata for GUI inspection.
 - Report malformed/truncated packets defensively.
@@ -152,22 +154,22 @@ Live capture needs suitable privileges, normally `CAP_NET_RAW` or root. Never ch
 - HTTP/2 and HTTP/3 are not parsed.
 - TLS decryption and certificate-chain parsing are absent; encrypted application data is not inspected.
 - SNI is available only when visible in a plaintext ClientHello; Encrypted ClientHello is not decoded.
-- Current capture and analysis are Ethernet-oriented. Raw IEEE 802.11/Radiotap decoding and monitor mode are **not implemented yet**.
+- Capture and analysis remain Ethernet-oriented. Radiotap parsing reports known field spans but does not interpret all metadata or decode the following IEEE 802.11 frame; 802.11 decoding and monitor-mode capture are **not implemented yet**.
 - There is no automated GUI test target. Additional test source files not registered by CMake are not part of the standard CTest run.
 
-## 7. Next planned capability: Wi-Fi analysis
+## 7. Next planned capability: IEEE 802.11 analysis
 
 **Status: Planned — not implemented.**
 
 Planned requirements for a future wireless milestone (not currently implemented):
 
 1. Preserve Ethernet and PCAP behavior without regression.
-2. Add bounded Radiotap header parsing, including present-bit/field alignment handling.
+2. ~~Add bounded Radiotap header parsing, including present-bit/field alignment handling.~~ Implemented for version 0 headers and known standard field layouts; unknown field layouts are reported without guessing their size.
 3. Add IEEE 802.11 frame-control parsing and management/control/data classification.
-4. Parse available metadata such as BSSID, transmitter/receiver addresses, SSID information elements, frequency/channel and signal strength when present.
+4. Parse available metadata such as BSSID, transmitter/receiver addresses and SSID information elements; interpret Radiotap frequency/channel and signal fields where present.
 5. Initially use an already configured monitor interface. Do not automatically change interface mode or channel.
 6. Route raw wireless frames to the 802.11 decoder, never to the Ethernet decoder.
-7. Add synthetic parser tests and sample fixtures that do not require Wi-Fi hardware, root privileges or access points.
+7. Add synthetic 802.11 parser tests and sample fixtures that do not require Wi-Fi hardware, root privileges or access points.
 8. Surface wireless fields in the GUI and statistics without breaking Ethernet packet views.
 
 Detailed delivery phases are in `IMPLEMENTATION.md`.

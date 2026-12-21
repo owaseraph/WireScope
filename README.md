@@ -192,7 +192,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Planned features
 
-The next planned milestone is datalink-aware Wi-Fi analysis: explicit datalink metadata; separate Ethernet and wireless decoding routes; independently tested Radiotap parsing; focused 802.11 frame-control, address-role, and management information-element decoding (including SSID); shared-core integration; and GUI presentation. Initial monitor-mode capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
+The next planned milestone is IEEE 802.11 analysis: focused frame-control, address-role, and management information-element decoding (including SSID); then separate wireless packet routing, shared-core integration, and GUI presentation. Radiotap header parsing and its deterministic tests are implemented. Initial monitor-mode capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
 
 ## Project layout
 

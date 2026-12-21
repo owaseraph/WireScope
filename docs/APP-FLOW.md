@@ -166,9 +166,9 @@ The UI must handle these states explicitly:
 
 ## 8. Planned wireless flow
 
-**Not implemented yet.** When Wi-Fi monitor support is added:
+**Partially implemented.** A standalone bounded parser handles version 0 Radiotap headers and known standard field layouts. It does not yet decode IEEE 802.11 frames or change the packet-analysis workflow. When Wi-Fi support is added:
 
-The planned sequence is to add explicit datalink metadata to packet boundaries; route Ethernet and wireless frames to separate decoders; implement and independently test Radiotap parsing; add focused 802.11 frame-control, address-role, and management information-element parsing (including SSID); integrate the behavior through shared core APIs; then add GUI presentation and improve processing performance. Use deterministic synthetic tests before fixture and build verification. Update documentation only for behavior implemented and verified.
+The remaining sequence is to add focused 802.11 frame-control, address-role, and management information-element parsing (including SSID); route Ethernet and wireless frames to separate decoders through shared core APIs; then add GUI presentation and improve processing performance. Radiotap parsing has an independent deterministic test target. Use synthetic tests for all new 802.11 behavior before fixture and build verification.
 
 ```text
 Choose an existing monitor-mode interface
