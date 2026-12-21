@@ -334,6 +334,14 @@ void test_interface_state_diagnostics() {
     assert_closed_once();
 
     reset();
+    state.interface_flags_error = EACCES;
+    ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
+                                 [] { return true; }, diagnostic);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InterfacePermissionDenied);
+    assert(diagnostic.system_error == EACCES);
+    assert_closed_once();
+
+    reset();
     state.bind_fails = true;
     state.bind_error = ENETDOWN;
     ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },

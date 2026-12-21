@@ -180,15 +180,19 @@ bool capture_live(const std::string& name,bool promiscuous,const PacketHandler& 
  if (ioctl(fd, SIOCGIFFLAGS, &interface_request) < 0) {
   const int flags_error = errno;
   const bool unavailable = flags_error == ENODEV || flags_error == ENXIO;
+  const bool permission_denied = flags_error == EPERM || flags_error == EACCES;
   set_diagnostic(diagnostic,
                  unavailable ? CaptureErrorCategory::InterfaceUnavailable
-                             : CaptureErrorCategory::SocketConfigurationFailed,
+                             : permission_denied ? CaptureErrorCategory::InterfacePermissionDenied
+                                                 : CaptureErrorCategory::SocketConfigurationFailed,
                  name,
                  unavailable ? "The network interface became unavailable during capture setup"
-                             : "Could not inspect the network interface state",
+                             : permission_denied ? "The kernel denied access to the network interface state"
+                                                 : "Could not inspect the network interface state",
                  flags_error,
                  unavailable ? "Refresh the interface list and choose an available interface."
-                             : "Check that the Linux packet socket and interface are available.");
+                             : permission_denied ? "Check the environment's network security policy and interface permissions."
+                                                 : "Check that the Linux packet socket and interface are available.");
   return false;
  }
  if ((interface_request.ifr_flags & IFF_UP) == 0) {
