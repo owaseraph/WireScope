@@ -66,7 +66,7 @@ Protocol tree   Hex/ASCII    Application metadata
 - On start, use the actual AF_PACKET socket setup as the preflight; do not make a separate permission probe. Display structured permission, interface, link-layer, socket-setup and receive diagnostics with errno and actionable remediation where available.
 - For raw-socket permission denial, explain the `CAP_NET_RAW` requirement and show `sudo setcap cap_net_raw+ep` with the exact running executable path. Explain that rebuilding may remove the file capability and that container/security policy can still block capture. Never run the command or elevate the application automatically.
 - Keep offline PCAP opening available when live capture permission is unavailable.
-- Capture reads run in a worker thread and place packets in a bounded 1,024-packet / 16 MiB handoff. The GUI drains batches of at most 256 packets every 10 ms. Offline reads wait for queue room; live capture drops newest packets on queue overflow and reports those application drops (kernel-level loss is not measured here). Decoding and analysis still run on the GUI thread.
+- Capture reads run in a worker thread and place packets in a bounded 1,024-packet / 16 MiB handoff. The GUI drains batches of at most 256 packets every 10 ms. Offline reads wait for queue room; live capture drops newest packets on queue overflow and reports those application drops separately. At live-session end, WireScope reports the AF_PACKET socket's `PACKET_STATISTICS` packet/drop snapshot when available; it is not interface-wide loss. Decoding and analysis still run on the GUI thread.
 
 ### Packet table
 
@@ -174,7 +174,7 @@ The UI must handle these states explicitly:
 - Capture stopped: preserve the captured data and statistics.
 - Live receive truncation: preserve the captured prefix and report captured length separately from wire length.
 - Old packet detail evicted: preserve the stable packet number and lifetime totals; clear packet-specific detail/hex when the selected row leaves retained history.
-- Application capture queue overflow: report packets dropped before analysis separately from history eviction; do not imply kernel drops are known.
+- Application capture queue overflow: report packets dropped before analysis separately from history eviction and AF_PACKET socket drops; do not imply hardware/interface loss is measured.
 - Analysis-history limits: show retained versus lifetime counts and indicate when DNS, TCP, or wireless detail histories are capped/evicted.
 
 ## 8. Wireless flow

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <memory>
+#include "wirescope/pcap_io.hpp"
 
 class BoundedCaptureQueue;
 
@@ -20,6 +21,9 @@ public:
                   std::shared_ptr<BoundedCaptureQueue> queue,
                   QObject* parent = nullptr);
     void requestStop() noexcept;
+    [[nodiscard]] const wirescope::CaptureStatistics& statistics() const noexcept {
+        return statistics_;
+    }
 
 signals:
     void captureCompleted(QString diagnosticMessage, bool fatal);
@@ -33,4 +37,5 @@ private:
     bool promiscuous_{};
     std::shared_ptr<BoundedCaptureQueue> queue_;
     std::atomic_bool stop_requested_{false};
+    wirescope::CaptureStatistics statistics_;
 };

@@ -77,7 +77,8 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Bound retained packet detail to 100,000 records or 128 MiB of captured packet bytes, whichever limit is reached first. Packet IDs remain monotonic; oldest retained detail is evicted, while lifetime analyzed-packet, wire-byte, protocol, timestamp-range and wireless-statistics aggregates remain independent of that window.
 - Bound parsed DNS history to 10,000 observations and a 16 MiB estimated owned-data budget; bound TCP connection history/active flows to 10,000/2,000, reassembled stream history to 2,000 streams and 64 MiB combined payload/pending bytes, and wireless BSSID/device/pair/evidence cardinalities to the public `AnalysisRetentionPolicy` defaults. New TCP flows are not tracked when the active-flow cap is full; omitted flows/high-cardinality wireless records and evicted histories have counters.
 - Apply a 10,000-observation / 16 MiB estimated owned-data budget to CLI DNS history as well; exports declare DNS history completeness and estimated retained bytes.
-- Keep the GUI capture handoff bounded to 1,024 queued packets and 16 MiB captured bytes. Offline PCAP reading backpressures; live capture rejects newest handoff packets and reports application-level drops separately from unknown kernel loss and retained-history eviction.
+- Keep the GUI capture handoff bounded to 1,024 queued packets and 16 MiB captured bytes. Offline PCAP reading backpressures; live capture rejects newest handoff packets and reports application-level drops separately from measured AF_PACKET socket drops (when available) and retained-history eviction. NIC/driver/interface loss remains unknown.
+- At live AF_PACKET session end, read the socket's `PACKET_STATISTICS` snapshot once and report `tp_packets` and `tp_drops` separately from application queue drops, analyzed packets and retained-history evictions. This is socket-level accounting only; it does not measure NIC/driver/interface loss or packets WireScope never received. If the kernel query fails, mark the snapshot unavailable rather than reporting zero.
 - Report malformed/truncated packets defensively.
 - Stop live capture cleanly.
 
@@ -165,7 +166,7 @@ Live capture requires `CAP_NET_RAW` in the active user/network namespace and may
 - `CapturedPacket` carries a PCAP link type or Linux hardware type as distinct alternatives, plus Linux `sll_protocol` separately. These identifiers are not interchangeable. Unsupported hardware types are retained but not decoded.
 - Live capture is Linux-specific through `AF_PACKET`.
 - Raw socket permission can still be denied in containers or restricted namespaces after a file capability is configured; the kernel's operation result is authoritative.
-- Live capture uses a fixed 256 KiB receive buffer; larger packets are retained with their truncated captured bytes and original wire length.
+- Live capture uses a fixed 256 KiB receive buffer; larger packets are retained with their truncated captured bytes and original wire length. Session-end `PACKET_STATISTICS` is a read-and-reset socket snapshot, queried once after capture; it is not a NIC-wide loss counter and can be unavailable on unsupported kernels.
 - The built-in no-libpcap filter parser does not implement arbitrary BPF, parentheses or OR expressions.
 - IP fragment reassembly is not implemented; fragmented transport datagrams are skipped by application analysis.
 - DNS over TCP, DNS over TLS and DNS over HTTPS are not decoded.

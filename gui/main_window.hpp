@@ -7,7 +7,6 @@
 
 #include <QMainWindow>
 
-#include <QString>
 #include <string>
 #include <memory>
 #include <QString>
@@ -88,4 +87,5 @@ private:
     bool capture_completion_received_{};
     bool capture_completion_fatal_{};
     QString capture_completion_message_;
+    wirescope::CaptureStatistics capture_statistics_;
 };

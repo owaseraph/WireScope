@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
@@ -53,12 +54,17 @@ struct State {
     int bind_error{EINVAL};
     bool membership_fails{};
     int membership_error{EPERM};
+    bool statistics_fails{};
+    int statistics_error{ENOPROTOOPT};
+    tpacket_stats packet_statistics{17U, 3U};
     unsigned socket_calls{};
     unsigned bind_calls{};
     unsigned timeout_calls{};
     unsigned membership_add_calls{};
     unsigned membership_drop_calls{};
     unsigned close_calls{};
+    unsigned statistics_calls{};
+    bool bind_metadata_valid{};
     int receive_flags{};
     bool timeout_value_valid{};
     std::vector<ReceiveStep> receives;
@@ -75,22 +81,78 @@ void test_frame_bytes_lengths_and_network_order() {
     constexpr ssize_t wire_length = 262147;
     state.receives.push_back(received(wire_length));
     unsigned handled = 0U;
+    wirescope::AnalysisEngine engine;
+    const auto before_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
     wirescope::CaptureDiagnostic diagnostic;
     const bool ok = wirescope::capture_live("fake0", false, [&](const auto& packet) {
         ++handled;
+        const auto after_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        assert(packet.timestamp_us >= before_us && packet.timestamp_us <= after_us);
         assert(packet.wire_length == static_cast<std::uint32_t>(wire_length));
         assert(packet.bytes.size() == 262144U);
         assert(packet.bytes.front() == 0x5aU && packet.bytes.back() == 0x5aU);
         const auto* hardware = std::get_if<wirescope::LinuxHardwareType>(&packet.link_type.framing);
         assert(hardware != nullptr && hardware->value == ARPHRD_ETHER);
         assert(packet.link_type.linux_protocol.value == ETH_P_IP);
+        assert(engine.ingest(packet));
+        assert(engine.packets().front().captured.timestamp_us == packet.timestamp_us);
+        assert(engine.packets().front().captured.bytes.size() == 262144U);
+        assert(engine.packets().front().captured.wire_length ==
+               static_cast<std::uint32_t>(wire_length));
         return false;
     }, [] { return false; }, diagnostic);
     assert(ok && diagnostic.category == wirescope::CaptureErrorCategory::None && handled == 1U);
     assert(state.timeout_calls == 1U);
     assert(state.timeout_value_valid);
     assert(state.receive_flags == MSG_TRUNC);
+    assert(state.bind_metadata_valid);
     assert_closed_once();
+}
+
+void test_kernel_statistics_are_read_at_session_end() {
+    reset();
+    state.receives.push_back(received(14));
+    wirescope::CaptureDiagnostic diagnostic;
+    wirescope::CaptureStatistics statistics;
+    const bool ok = wirescope::capture_live("fake0", false,
+        [](const auto&) { return false; }, [] { return false; }, diagnostic, &statistics);
+    assert(ok && diagnostic.category == wirescope::CaptureErrorCategory::None);
+    assert(state.statistics_calls == 1U);
+    assert(statistics.kernel_socket_statistics_available);
+    assert(statistics.kernel_socket_packets == 17U);
+    assert(statistics.kernel_socket_drops == 3U);
+    assert_closed_once();
+
+    reset();
+    state.statistics_fails = true;
+    state.receives.push_back(received(14));
+    statistics.kernel_socket_statistics_available = true;
+    statistics.kernel_socket_packets = 99U;
+    statistics.kernel_socket_drops = 88U;
+    const bool unavailable = wirescope::capture_live("fake0", false,
+        [](const auto&) { return false; }, [] { return false; }, diagnostic, &statistics);
+    assert(unavailable);
+    assert(state.statistics_calls == 1U);
+    assert(!statistics.kernel_socket_statistics_available);
+    assert(statistics.kernel_socket_packets == 0U && statistics.kernel_socket_drops == 0U);
+    assert_closed_once();
+}
+
+void test_long_interface_name_is_rejected_before_lookup() {
+    reset();
+    const std::string name(static_cast<std::size_t>(IFNAMSIZ), 'x');
+    wirescope::CaptureDiagnostic diagnostic;
+    wirescope::CaptureStatistics statistics;
+    const bool ok = wirescope::capture_live(name, false,
+        [](const auto&) { return true; }, [] { return true; }, diagnostic, &statistics);
+    assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::InvalidInterface);
+    assert(diagnostic.message.find("too long") != std::string::npos);
+    assert(state.socket_calls == 0U && state.close_calls == 0U);
+    assert(!statistics.kernel_socket_statistics_available);
 }
 
 void test_unsupported_hardware_is_retained() {
@@ -190,11 +252,14 @@ void test_receive_retry_and_error() {
     failed.error = EIO;
     state.receives.push_back(failed);
     wirescope::CaptureDiagnostic diagnostic;
+    wirescope::CaptureStatistics statistics;
     const bool ok = wirescope::capture_live("fake0", false, [](const auto&) { return true; },
-                                             [] { return false; }, diagnostic);
+                                             [] { return false; }, diagnostic, &statistics);
     assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::ReceiveFailed);
     assert(diagnostic.system_error == EIO && diagnostic.interface_name == "fake0");
     assert(state.next_receive == 3U);
+    assert(statistics.kernel_socket_statistics_available);
+    assert(statistics.kernel_socket_packets == 17U && statistics.kernel_socket_drops == 3U);
     assert_closed_once();
 }
 
@@ -398,8 +463,13 @@ extern "C" int __wrap_socket(int domain, int type, int protocol) {
     if (state.socket_result < 0) errno = state.socket_error;
     return state.socket_result;
 }
-extern "C" int __wrap_bind(int, const sockaddr*, socklen_t) {
+extern "C" int __wrap_bind(int, const sockaddr* address, socklen_t length) {
     ++state.bind_calls;
+    const auto* packet_address = reinterpret_cast<const sockaddr_ll*>(address);
+    state.bind_metadata_valid = address != nullptr &&
+        length == static_cast<socklen_t>(sizeof(sockaddr_ll)) &&
+        packet_address->sll_family == AF_PACKET && packet_address->sll_ifindex == 7 &&
+        packet_address->sll_protocol == htons(ETH_P_ALL);
     if (state.bind_fails) errno = state.bind_error;
     return state.bind_fails ? -1 : 0;
 }
@@ -437,6 +507,20 @@ extern "C" int __wrap_setsockopt(int, int level, int option, const void* value,
     if (level == SOL_PACKET && option == PACKET_DROP_MEMBERSHIP) ++state.membership_drop_calls;
     return 0;
 }
+extern "C" int __wrap_getsockopt(int, int level, int option, void* value,
+                                   socklen_t* value_length) {
+    assert(level == SOL_PACKET && option == PACKET_STATISTICS);
+    ++state.statistics_calls;
+    if (state.statistics_fails) {
+        errno = state.statistics_error;
+        return -1;
+    }
+    assert(value != nullptr && value_length != nullptr);
+    assert(*value_length >= static_cast<socklen_t>(sizeof(tpacket_stats)));
+    std::memcpy(value, &state.packet_statistics, sizeof(state.packet_statistics));
+    *value_length = static_cast<socklen_t>(sizeof(state.packet_statistics));
+    return 0;
+}
 extern "C" ssize_t __wrap_recvfrom(int, void* buffer, size_t length, int flags,
                                     sockaddr* address, socklen_t* address_length) {
     state.receive_flags = flags;
@@ -472,6 +556,8 @@ extern "C" unsigned int __wrap_if_nametoindex(const char*) {
 
 int main() {
     test_frame_bytes_lengths_and_network_order();
+    test_kernel_statistics_are_read_at_session_end();
+    test_long_interface_name_is_rejected_before_lookup();
     test_unsupported_hardware_is_retained();
     test_wireless_hardware_types_reach_shared_decoder();
     test_stop_and_handler_false_close_socket();

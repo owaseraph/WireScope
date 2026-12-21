@@ -35,6 +35,28 @@ public:
 private:
  int fd_;
 };
+
+class PacketStatisticsSnapshot {
+public:
+ PacketStatisticsSnapshot(int fd, CaptureStatistics* statistics) noexcept
+     : fd_(fd), statistics_(statistics) {}
+ ~PacketStatisticsSnapshot() {
+  if (statistics_ == nullptr) return;
+  tpacket_stats snapshot{};
+  socklen_t length = static_cast<socklen_t>(sizeof(snapshot));
+  if (getsockopt(fd_, SOL_PACKET, PACKET_STATISTICS, &snapshot, &length) == 0 &&
+      length >= static_cast<socklen_t>(sizeof(snapshot))) {
+   statistics_->kernel_socket_statistics_available = true;
+   statistics_->kernel_socket_packets = snapshot.tp_packets;
+   statistics_->kernel_socket_drops = snapshot.tp_drops;
+  }
+ }
+ PacketStatisticsSnapshot(const PacketStatisticsSnapshot&) = delete;
+ PacketStatisticsSnapshot& operator=(const PacketStatisticsSnapshot&) = delete;
+private:
+ int fd_;
+ CaptureStatistics* statistics_;
+};
 #endif
 
 void set_diagnostic(CaptureDiagnostic& diagnostic, CaptureErrorCategory category,
@@ -127,10 +149,19 @@ std::vector<std::string> list_interfaces(){std::vector<std::string> out;
 #endif
  return out;
 }
-bool capture_live(const std::string& name,bool promiscuous,const PacketHandler& handler,const StopPredicate& should_stop,CaptureDiagnostic& diagnostic){
+bool capture_live(const std::string& name,bool promiscuous,const PacketHandler& handler,
+                  const StopPredicate& should_stop,CaptureDiagnostic& diagnostic,
+                  CaptureStatistics* statistics){
  diagnostic = CaptureDiagnostic{};
+ if (statistics != nullptr) *statistics = CaptureStatistics{};
 #ifdef __linux__
- errno = 0;
+  if (name.size() >= IFNAMSIZ) {
+   set_diagnostic(diagnostic, CaptureErrorCategory::InvalidInterface, name,
+                  "Network interface name is too long", 0,
+                  "Select an existing Linux interface with a valid interface name.");
+   return false;
+  }
+  errno = 0;
  const unsigned idx=if_nametoindex(name.c_str());
  if(idx==0U){
   const int lookup_error = errno;
@@ -166,16 +197,11 @@ bool capture_live(const std::string& name,bool promiscuous,const PacketHandler& 
   }
   return false;
  }
- [[maybe_unused]] const SocketHandle socket_handle(fd);
+  [[maybe_unused]] const SocketHandle socket_handle(fd);
+  [[maybe_unused]] const PacketStatisticsSnapshot statistics_snapshot(fd, statistics);
 
  ifreq interface_request{};
- if (name.size() >= sizeof(interface_request.ifr_name)) {
-  set_diagnostic(diagnostic, CaptureErrorCategory::InvalidInterface, name,
-                 "Network interface name is too long", 0,
-                 "Select an existing Linux interface with a valid interface name.");
-  return false;
- }
- std::copy(name.begin(), name.end(), interface_request.ifr_name);
+  std::copy(name.begin(), name.end(), interface_request.ifr_name);
  interface_request.ifr_name[name.size()] = '\0';
  if (ioctl(fd, SIOCGIFFLAGS, &interface_request) < 0) {
   const int flags_error = errno;
