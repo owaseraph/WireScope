@@ -38,6 +38,7 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 |---|---|
 | `include/wirescope/` | Public value types and API declarations |
 | `src/decoder.cpp` | Ethernet, VLAN, IPv4/IPv6 and transport decoding |
+| `src/ieee80211_parser.cpp` | Standalone bounded IEEE 802.11 MAC frame and management SSID parsing |
 | `src/radiotap_parser.cpp` | Standalone bounded Radiotap version 0 header and field-span parsing |
 | `src/tcp_tracker.cpp` | TCP connection state and counters |
 | `src/tcp_reassembler.cpp` | Directional TCP payload reconstruction |
@@ -60,6 +61,7 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - On Linux, capture from a selected interface through `AF_PACKET` raw sockets and preserve the per-packet Linux hardware type and host-order protocol reported by `sockaddr_ll`.
 - Report captured and wire lengths separately when an AF_PACKET receive buffer truncates a frame; close the socket on all exits and fail if the receive timeout cannot be configured.
 - Parse version 0 Radiotap headers independently, including extended present bitmaps, field alignment and bounds checks for standard fields with known layouts.
+- Parse IEEE 802.11 frame control and supported management, control and data headers independently; derive defined address roles and parse SSID information elements from supported management subtypes.
 - Enumerate interfaces and optionally request promiscuous mode.
 - Decode Ethernet II, stacked 802.1Q/802.1ad VLAN tags, IPv4, IPv6, supported IPv6 extension headers, TCP and UDP.
 - Retain captured bytes and decoded metadata for GUI inspection.
@@ -156,19 +158,19 @@ Live capture needs suitable privileges, normally `CAP_NET_RAW` or root. Never ch
 - HTTP/2 and HTTP/3 are not parsed.
 - TLS decryption and certificate-chain parsing are absent; encrypted application data is not inspected.
 - SNI is available only when visible in a plaintext ClientHello; Encrypted ClientHello is not decoded.
-- Capture and analysis remain Ethernet-oriented. Radiotap parsing reports known field spans but does not interpret all metadata or decode the following IEEE 802.11 frame; 802.11 decoding and monitor-mode capture are **not implemented yet**.
+- Capture and analysis remain Ethernet-oriented. Radiotap metadata is not fully interpreted, and the standalone IEEE 802.11 parser is not connected to capture routing or GUI presentation. Monitor-mode capture is **not implemented yet**.
 - There is no automated GUI test target. Additional test source files not registered by CMake are not part of the standard CTest run.
 
 ## 7. Next planned capability: IEEE 802.11 analysis
 
-**Status: Planned — not implemented.**
+**Status: Partially implemented — standalone frame and SSID parsing exist; routing and presentation are planned.**
 
 Planned requirements for a future wireless milestone (not currently implemented):
 
 1. Preserve Ethernet and PCAP behavior without regression.
 2. ~~Add bounded Radiotap header parsing, including present-bit/field alignment handling.~~ Implemented for version 0 headers and known standard field layouts; unknown field layouts are reported without guessing their size.
-3. Add IEEE 802.11 frame-control parsing and management/control/data classification.
-4. Parse available metadata such as BSSID, transmitter/receiver addresses and SSID information elements; interpret Radiotap frequency/channel and signal fields where present.
+3. ~~Add IEEE 802.11 frame-control parsing and management/control/data classification.~~ Implemented for supported header classes and subtypes.
+4. ~~Parse available metadata such as BSSID, transmitter/receiver addresses and SSID information elements.~~ Address roles and SSID parsing are implemented where defined by supported frame layouts. Interpret Radiotap frequency/channel and signal fields where present.
 5. Initially use an already configured monitor interface. Do not automatically change interface mode or channel.
 6. Route raw wireless frames to the 802.11 decoder, never to the Ethernet decoder.
 7. Add synthetic 802.11 parser tests and sample fixtures that do not require Wi-Fi hardware, root privileges or access points.

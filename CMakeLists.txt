@@ -20,7 +20,11 @@ function(wirescope_target target)
 endfunction()
 
 # Core packet decoder
-add_library(wirescope_decoder src/decoder.cpp src/radiotap_parser.cpp)
+add_library(wirescope_decoder
+  src/decoder.cpp
+  src/ieee80211_parser.cpp
+  src/radiotap_parser.cpp
+)
 add_library(WireScope::Decoder ALIAS wirescope_decoder)
 target_include_directories(wirescope_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(wirescope_decoder PUBLIC cxx_std_20)
@@ -132,6 +136,12 @@ if(WIRESCOPE_BUILD_TESTS)
   wirescope_target(radiotap_tests)
   target_compile_options(radiotap_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
   add_test(NAME radiotap_tests COMMAND radiotap_tests)
+
+  add_executable(ieee80211_tests tests/ieee80211_tests.cpp)
+  target_link_libraries(ieee80211_tests PRIVATE WireScope::Decoder)
+  wirescope_target(ieee80211_tests)
+  target_compile_options(ieee80211_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+  add_test(NAME ieee80211_tests COMMAND ieee80211_tests)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(live_capture_tests tests/live_capture_tests.cpp)

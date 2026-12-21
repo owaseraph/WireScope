@@ -22,7 +22,7 @@ Check the current GitHub head before starting a task; branch and commit names in
 
 ## Phase 1 — Wi-Fi capture and datalink-aware architecture
 
-**Status: In progress — link-type foundation, standalone Radiotap parser, PCAP metadata routing and live-capture boundary hardening implemented; 802.11 decoding remains planned**
+**Status: In progress — link-type foundation, standalone Radiotap parser, PCAP metadata routing, live-capture boundary hardening, and standalone 802.11 frame parsing implemented; wireless routing and GUI integration remain planned**
 **Suggested branch:** `feat/wifi-monitor-mode`
 
 ### Goal
@@ -34,7 +34,7 @@ Add wireless packet capture from a monitor-mode interface without breaking exist
 1. ~~Introduce explicit datalink metadata at capture and packet boundaries.~~ Implemented with distinct PCAP link type, Linux hardware type, and Linux packet protocol metadata; do not infer link type from frame bytes.
 2. ~~Keep decoder dispatch explicit.~~ Only recognized Ethernet framing reaches the Ethernet decoder; other types are retained with an explicit unsupported error. A wireless decoding route remains planned.
 3. ~~Implement Radiotap parsing as a dedicated core parser, including variable present bitmaps, field alignment, bounds checks, and safe handling of unknown fields. Test it independently.~~ Implemented and tested for version 0 headers and known standard field layouts; unknown layouts are reported as unsupported.
-4. Add focused IEEE 802.11 decoding: frame control and type/subtype, address roles for covered frame types, and management information elements such as SSID. Represent unavailable or ambiguous fields explicitly.
+4. ~~Add focused IEEE 802.11 decoding: frame control and type/subtype, address roles for covered frame types, and management information elements such as SSID. Represent unavailable or ambiguous fields explicitly.~~ Implemented as an independent core parser with management/control/data classification, checked header lengths, defined address roles and SSID information-element parsing for supported management subtypes.
 5. Integrate parsed Radiotap metadata and IEEE 802.11 decoding through shared core APIs. Linux live capture retains both `sockaddr_ll::sll_hatype` and `sll_protocol`; interpreting all Radiotap values and decoding 802.11 frames remain future work.
 6. Add GUI presentation for wireless metadata and improve processing performance. The current GUI ingests and analyzes delivered packets on its GUI thread, so include a design for keeping high-rate capture responsive.
 7. Add deterministic synthetic parser and routing tests that need no hardware or privileges, followed by fixture-based regression checks and CLI/Qt-enabled build verification.
