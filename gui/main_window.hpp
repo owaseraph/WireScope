@@ -1,6 +1,7 @@
 #pragma once
 
 #include "capture_worker.hpp"
+#include "bounded_capture_queue.hpp"
 #include "packet_table_model.hpp"
 #include "wirescope/analysis_engine.hpp"
 
@@ -8,6 +9,8 @@
 
 #include <QString>
 #include <string>
+#include <memory>
+#include <QString>
 
 class QCheckBox;
 class QComboBox;
@@ -37,9 +40,8 @@ private:
     void stopCapture();
     void refreshInterfaces();
     void applyDisplayFilter();
-    void handlePacket(const QByteArray& bytes, quint64 timestampUs, quint32 wireLength,
-                      quint32 linkTypeValue, quint8 linkTypeNamespace,
-                      quint16 linuxPacketProtocol);
+    void drainCaptureQueue();
+    void handlePacket(wirescope::CapturedPacket packet);
     void handleCaptureFinished(const QString& errorMessage, bool fatal);
     void handleWorkerStopped();
     void showPacket(int row);
@@ -56,6 +58,7 @@ private:
     wirescope::AnalysisEngine engine_;
     PacketTableModel* packet_model_{};
     CaptureWorker* worker_{};
+    std::shared_ptr<BoundedCaptureQueue> capture_queue_;
     QAction* open_action_{};
     QAction* start_action_{};
     QAction* stop_action_{};
@@ -76,5 +79,13 @@ private:
     QLabel* dns_count_label_{};
     QTabWidget* tabs_{};
     QTimer* refresh_timer_{};
+    QTimer* drain_timer_{};
     bool capture_running_{};
+    bool analysis_views_dirty_{};
+    std::uint64_t packet_ingest_failures_{};
+    bool capture_worker_finished_{};
+    bool live_capture_session_{};
+    bool capture_completion_received_{};
+    bool capture_completion_fatal_{};
+    QString capture_completion_message_;
 };

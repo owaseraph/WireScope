@@ -38,7 +38,7 @@ Qt is optional. If `qt6-base` is installed, CMake should configure `wirescope-gu
 
 ## 3. Current automated test targets
 
-CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux. When Qt 6 Widgets is available, it also registers an offscreen `statistics_widget_tests` target (eleven tests on Linux with Qt):
+CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux. When Qt 6 Widgets is available, it also registers offscreen `statistics_widget_tests` and `packet_table_model_tests` targets (twelve tests on Linux with Qt):
 
 | Test | Responsibility |
 |---|---|
@@ -53,6 +53,7 @@ CMake registers nine portable CTest executables and adds `live_capture_tests` on
 | `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements, selected management fixed fields and malformed inputs |
 | `live_capture_tests` | AF_PACKET metadata, structured permission/interface/socket diagnostics, Linux wireless hardware routing, truncation, stop/error handling and cleanup using syscall doubles |
 | `statistics_widget_tests` | Offscreen Statistics widget empty state, wireless BSSID display cap, evidence table, SSID byte rendering and missing metadata |
+| `packet_table_model_tests` | Bounded capture handoff overflow/FIFO/backpressure accounting, offline worker delivery/closure, batched model insertion, stable packet IDs and oldest-row removal |
 
 Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is no automated full GUI workflow target; the offscreen Statistics widget target covers its wireless table population. GUI interaction verification is covered by the manual checklist below.
 
@@ -129,14 +130,16 @@ With Qt 6 Widgets installed and `wirescope-gui` built:
 - [ ] Open HTTP/TLS details where the selected capture contains those protocols.
 - [ ] Check protocol distribution, top conversations and traffic timeline.
 - [ ] Open Statistics → Wireless on both Ethernet-only and wireless fixtures; verify parsed frame subtype counts, BSSID/SSID bytes, channel frequencies, and unavailable signal fields.
-- [ ] Open Statistics → Wireless → Device / management evidence; verify event wording, packet references, and that request-only evidence remains incomplete.
+- [ ] Open Statistics → Wireless → Device / management evidence; verify event wording, packet references, and that request-only evidence remains incomplete. The event table shows the latest 1,000 retained rows.
 - [ ] Apply a valid display filter, then an invalid one; invalid input must not destroy the capture.
 - [ ] Start and stop live capture on a permitted Linux interface; verify the window remains responsive.
 - [ ] Close the window during or immediately after capture; verify the worker stops safely.
+- [ ] Confirm packet rows remain bounded during a long capture, selection clears if its packet is evicted, and lifetime counters remain larger than retained-row count.
+- [ ] Verify application-queue drops are reported separately from history eviction; kernel-level packet loss is not measured here.
 
 Live capture permission checks must be performed by the developer. Do not add automatic privilege escalation to the test suite.
 
-Current implementation note: capture reads run in a worker thread, but packet ingestion, decoding, and analysis run on the GUI thread when delivered packets are handled. The live-capture checklist is a manual responsiveness check; it does not imply that all packet processing is off-thread.
+Current implementation note: capture reads run in a worker thread; packet ingestion, decoding, and analysis remain on the GUI thread but use a bounded handoff and batches of at most 256. The live-capture checklist is still needed for interactive responsiveness and does not imply that all packet processing is off-thread.
 
 The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, Linux namespace collisions, separate captured/wire lengths and safe retention of unsupported link types. These checks are synthetic and require no capture privileges.
 
@@ -147,6 +150,16 @@ The shared wireless-statistics tests verify multiple BSSIDs, no-DS/To-DS/From-DS
 Wireless management/control and undecapsulated data records do not satisfy IP/transport filters. Valid unprotected LLC/SNAP IPv4/IPv6 data uses the existing IP, port and host filters. MAC/BSSID/SSID filters remain unimplemented. The CLI skips all wireless records when a libpcap Ethernet BPF expression is active and prints a warning.
 
 Wireless relationship tests verify management status/authentication fields, wildcard probe BSSID handling, request/retry/response lifecycle evidence, unmatched responses, malformed response exclusion, stable packet references, role observations and clear/reset behavior. The GUI separates raw evidence events from capture-scoped station/BSSID summaries; summaries do not assert present association state. Retry transmissions remain separate evidence rows.
+
+Capture retention coverage uses a 20,000-packet synthetic AnalysisEngine run with 128-record / 4 KiB limits and asserts retained IDs, byte bounds, lifetime counters, and eviction totals without RSS timing thresholds. Byte-limit, oversized packet, DNS history, wireless evidence/cardinality, TCP stream/connection, active-flow rejection, queue drop accounting, model batch insertion, and model row removal boundaries are deterministic. Default engine limits are 100,000 packet records / 128 MiB captured bytes, 10,000 DNS observations / 16 MiB estimated message data, 10,000 TCP connections / 2,000 active connections, 2,000 streams / 64 MiB aggregate stream payload and pending bytes, and bounded wireless detail. New TCP flows are not tracked while the active-flow cap is full. These byte counts exclude container allocator overhead and are not an exact process RSS guarantee.
+
+Repeat the deterministic sustained-ingestion workload with:
+
+```bash
+ctest --test-dir build-debug -R 'analysis_engine_tests|tcp_tests|packet_table_model_tests' --output-on-failure
+```
+
+For an operational CLI history-bound check, use `--history-packets N`; JSON `capture_summary` reports analyzed totals, retained/evicted summaries and `packet_history_complete`. CLI DNS history is capped at 10,000 observations / 16 MiB estimated message data and reports `dns_history_complete` and retained estimated bytes. CSV exports only retained packet summaries, and the CLI prints the retained/evicted summary to standard output.
 
 On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks successful initialization, `EACCES` and `EPERM` socket creation, `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`ESOCKTNOSUPPORT` unsupported AF_PACKET results, invalid and down interfaces, bind/configuration/receive failures, unexpected socket termination, unsupported hardware diagnostics, link metadata, distinct captured/wire lengths, stop behavior and descriptor cleanup. It also checks the shared CLI/GUI diagnostic formatter includes the executable-specific `setcap` command and returns a nonzero failure status. Frontend event wiring and CLI `/proc/self/exe` resolution remain covered by the build and manual checks rather than a dedicated GUI/CLI test target.
 

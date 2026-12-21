@@ -84,6 +84,7 @@ if(WIRESCOPE_BUILD_GUI)
       gui/main_window.hpp
       gui/capture_worker.cpp
       gui/capture_worker.hpp
+      gui/bounded_capture_queue.hpp
       gui/packet_table_model.cpp
       gui/packet_table_model.hpp
       gui/tcp_stream_dialog.cpp
@@ -172,6 +173,26 @@ if(WIRESCOPE_BUILD_TESTS)
     target_compile_options(statistics_widget_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
     add_test(NAME statistics_widget_tests COMMAND statistics_widget_tests)
     set_tests_properties(statistics_widget_tests PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    )
+
+    add_executable(packet_table_model_tests
+      tests/packet_table_model_tests.cpp
+      gui/packet_table_model.cpp
+      gui/packet_table_model.hpp
+      gui/capture_worker.cpp
+      gui/capture_worker.hpp
+      gui/bounded_capture_queue.hpp
+    )
+    target_include_directories(packet_table_model_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/gui)
+    target_link_libraries(packet_table_model_tests PRIVATE WireScope::Analysis Qt6::Widgets)
+    target_compile_definitions(packet_table_model_tests PRIVATE
+      WIRESCOPE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+    set_target_properties(packet_table_model_tests PROPERTIES AUTOMOC ON)
+    wirescope_target(packet_table_model_tests)
+    target_compile_options(packet_table_model_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    add_test(NAME packet_table_model_tests COMMAND packet_table_model_tests)
+    set_tests_properties(packet_table_model_tests PROPERTIES
       ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
     )
   endif()

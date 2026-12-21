@@ -685,6 +685,97 @@ void test_wireless_relationship_fixture_ingestion() {
     }
 }
 
+void test_packet_history_retention_and_lifetime_counters() {
+    wirescope::AnalysisRetentionPolicy policy;
+    policy.max_packet_records = 3U;
+    policy.max_captured_packet_bytes = 20U;
+    policy.max_dns_observations = 1U;
+    policy.max_wireless_evidence = 2U;
+    policy.max_wireless_devices = 2U;
+    policy.max_wireless_relationships = 1U;
+    policy.max_wireless_bssids = 1U;
+    policy.max_ssids_per_bssid = 1U;
+    wirescope::AnalysisEngine engine(300'000'000U, policy);
+
+    auto packet = [](std::size_t bytes, std::uint64_t timestamp, std::uint32_t wire) {
+        wirescope::CapturedPacket value;
+        value.timestamp_us = timestamp;
+        value.wire_length = wire;
+        value.bytes.resize(bytes, 0U);
+        return value;
+    };
+    assert(engine.ingest(packet(8U, 10U, 10U)));
+    assert(engine.ingest(packet(12U, 20U, 15U)));
+    assert(engine.retained_packet_bytes() == 20U);
+    assert(engine.ingest(packet(8U, 30U, 8U)));
+    assert(engine.packets().size() == 2U);
+    assert(engine.packets().front().number == 2U);
+    assert(engine.packets().back().number == 3U);
+    assert(engine.packet_by_number(1U) == nullptr);
+    assert(engine.packet_by_number(2U) == &engine.packets().front());
+    assert(engine.total_wire_bytes() == 33U);
+    assert(engine.counters().packets_analyzed == 3U);
+    assert(engine.counters().packet_records_evicted == 1U);
+    assert(engine.protocol_packet_count("OTHER") == 3U);
+
+    assert(engine.ingest(packet(24U, 40U, 40U)));
+    assert(engine.counters().packet_records_not_retained == 1U);
+    assert(engine.packets().size() == 2U);
+    assert(engine.packets().front().number == 2U);
+
+    const auto& retained = engine.packets();
+    static_cast<void>(retained);
+    engine.clear();
+    assert(engine.packets().empty());
+    assert(engine.counters().packets_analyzed == 0U);
+    assert(engine.total_wire_bytes() == 0U);
+    assert(engine.next_packet_number() == 1U);
+
+    wirescope::AnalysisRetentionPolicy stress_policy;
+    stress_policy.max_packet_records = 128U;
+    stress_policy.max_captured_packet_bytes = 4096U;
+    wirescope::AnalysisEngine stress(300'000'000U, stress_policy);
+    for (std::uint64_t index = 0U; index < 20'000U; ++index)
+        assert(stress.ingest(packet(32U, index, 64U)));
+    assert(stress.packets().size() == 128U);
+    assert(stress.retained_packet_bytes() == 4096U);
+    assert(stress.packets().front().number == 19'873U);
+    assert(stress.packets().back().number == 20'000U);
+    assert(stress.total_wire_bytes() == 1'280'000U);
+    assert(stress.counters().packet_records_evicted == 19'872U);
+}
+
+void test_protocol_and_wireless_history_limits() {
+    wirescope::AnalysisRetentionPolicy dns_policy;
+    dns_policy.max_dns_observations = 1U;
+    wirescope::AnalysisEngine dns_engine(300'000'000U, dns_policy);
+    load_capture(std::string(WIRESCOPE_FIXTURE_DIR) + "/dns-demo.pcap", dns_engine);
+    assert(dns_engine.counters().packets_analyzed == 2U);
+    assert(dns_engine.dns_messages().size() == 1U);
+    assert(dns_engine.counters().dns_observations_evicted == 1U);
+
+    wirescope::AnalysisRetentionPolicy wireless_policy;
+    wireless_policy.max_wireless_evidence = 2U;
+    wireless_policy.max_wireless_devices = 2U;
+    wireless_policy.max_wireless_relationships = 1U;
+    wireless_policy.max_wireless_bssids = 1U;
+    wireless_policy.max_ssids_per_bssid = 1U;
+    wireless_policy.max_channel_frequencies_per_bssid = 1U;
+    wireless_policy.max_packet_records = 2U;
+    wirescope::AnalysisEngine wireless(300'000'000U, wireless_policy);
+    load_capture(std::string(WIRESCOPE_FIXTURE_DIR) +
+                 "/wireless-relationships-demo.pcap", wireless);
+    assert(wireless.wireless_relationship_evidence().size() == 2U);
+    assert(wireless.wireless_devices().size() <= 2U);
+    assert(wireless.wireless_relationships().size() <= 1U);
+    assert(wireless.wireless_statistics().bssids.size() <= 1U);
+    assert(wireless.counters().wireless_evidence_evicted == 5U);
+    assert(wireless.counters().wireless_relationships_not_tracked > 0U);
+    assert(wireless.packets().size() == 2U);
+    assert(wireless.packets().front().number == 6U);
+    assert(wireless.wireless_statistics().bssids.front().packets == 6U);
+}
+
 } // namespace
 
 int main() {
@@ -698,5 +789,7 @@ int main() {
     test_wireless_statistics_roles_metadata_and_limits();
     test_wireless_relationship_evidence_and_lifecycle();
     test_wireless_relationship_fixture_ingestion();
+    test_packet_history_retention_and_lifetime_counters();
+    test_protocol_and_wireless_history_limits();
     std::cout << "Analysis engine tests passed.\n";
 }

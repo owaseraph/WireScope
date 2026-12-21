@@ -10,12 +10,14 @@
 #include <QStringList>
 
 #include <array>
+#include <algorithm>
+#include <iterator>
 
 PacketTableModel::PacketTableModel(const wirescope::AnalysisEngine& engine, QObject* parent)
     : QAbstractTableModel(parent), engine_(engine) {}
 
 int PacketTableModel::rowCount(const QModelIndex& parent) const {
-    return parent.isValid() ? 0 : static_cast<int>(visible_indices_.size());
+    return parent.isValid() ? 0 : static_cast<int>(visible_packet_numbers_.size());
 }
 
 int PacketTableModel::columnCount(const QModelIndex& parent) const {
@@ -81,20 +83,38 @@ QVariant PacketTableModel::headerData(int section, Qt::Orientation orientation, 
     return QString::fromLatin1(headers[static_cast<std::size_t>(section)]);
 }
 
-void PacketTableModel::appendPacket(std::size_t packet_index) {
-    const auto& packets = engine_.packets();
-    if (packet_index >= packets.size()) return;
-    std::string error;
-    if (!packet_matches_filter(packets[packet_index], filter_, error)) return;
-    const int row = rowCount();
-    beginInsertRows(QModelIndex(), row, row);
-    visible_indices_.push_back(packet_index);
+void PacketTableModel::appendPackets(std::uint64_t first_packet_number,
+                                     std::uint64_t last_packet_number) {
+    std::vector<std::uint64_t> additions;
+    for (std::uint64_t number = first_packet_number; number <= last_packet_number; ++number) {
+        const auto* packet = engine_.packet_by_number(number);
+        if (packet != nullptr) {
+            std::string error;
+            if (packet_matches_filter(*packet, filter_, error)) additions.push_back(number);
+        }
+        if (number == UINT64_MAX) break;
+    }
+    if (additions.empty()) return;
+    const int first_row = rowCount();
+    const int last_row = first_row + static_cast<int>(additions.size()) - 1;
+    beginInsertRows(QModelIndex(), first_row, last_row);
+    visible_packet_numbers_.insert(visible_packet_numbers_.end(), additions.begin(), additions.end());
     endInsertRows();
+}
+
+void PacketTableModel::evictBefore(std::uint64_t first_retained_packet_number) {
+    const auto end = std::lower_bound(visible_packet_numbers_.begin(), visible_packet_numbers_.end(),
+                                      first_retained_packet_number);
+    const int remove_count = static_cast<int>(std::distance(visible_packet_numbers_.begin(), end));
+    if (remove_count <= 0) return;
+    beginRemoveRows(QModelIndex(), 0, remove_count - 1);
+    visible_packet_numbers_.erase(visible_packet_numbers_.begin(), end);
+    endRemoveRows();
 }
 
 void PacketTableModel::resetModel() {
     beginResetModel();
-    visible_indices_.clear();
+    visible_packet_numbers_.clear();
     endResetModel();
 }
 
@@ -105,13 +125,13 @@ bool PacketTableModel::setDisplayFilter(const std::string& expression, std::stri
 
     beginResetModel();
     filter_ = expression;
-    visible_indices_.clear();
+    visible_packet_numbers_.clear();
     const auto& packets = engine_.packets();
-    visible_indices_.reserve(packets.size());
-    for (std::size_t index = 0U; index < packets.size(); ++index) {
+    visible_packet_numbers_.reserve(packets.size());
+    for (const auto& packet : packets) {
         std::string ignored;
-        if (packet_matches_filter(packets[index], filter_, ignored)) {
-            visible_indices_.push_back(index);
+        if (packet_matches_filter(packet, filter_, ignored)) {
+            visible_packet_numbers_.push_back(packet.number);
         }
     }
     endResetModel();
@@ -119,12 +139,17 @@ bool PacketTableModel::setDisplayFilter(const std::string& expression, std::stri
 }
 
 const wirescope::PacketRecord* PacketTableModel::packetAt(int row) const noexcept {
-    if (row < 0 || static_cast<std::size_t>(row) >= visible_indices_.size()) return nullptr;
-    const std::size_t index = visible_indices_[static_cast<std::size_t>(row)];
-    const auto& packets = engine_.packets();
-    return index < packets.size() ? &packets[index] : nullptr;
+    if (row < 0 || static_cast<std::size_t>(row) >= visible_packet_numbers_.size()) return nullptr;
+    return engine_.packet_by_number(visible_packet_numbers_[static_cast<std::size_t>(row)]);
 }
 
-const std::vector<std::size_t>& PacketTableModel::visiblePacketIndices() const noexcept {
-    return visible_indices_;
+int PacketTableModel::rowForPacketNumber(std::uint64_t packet_number) const noexcept {
+    const auto found = std::lower_bound(visible_packet_numbers_.begin(),
+                                        visible_packet_numbers_.end(), packet_number);
+    return found == visible_packet_numbers_.end() || *found != packet_number
+        ? -1 : static_cast<int>(std::distance(visible_packet_numbers_.begin(), found));
+}
+
+const std::vector<std::uint64_t>& PacketTableModel::visiblePacketNumbers() const noexcept {
+    return visible_packet_numbers_;
 }

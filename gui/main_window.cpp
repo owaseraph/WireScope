@@ -49,6 +49,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -328,8 +329,20 @@ MainWindow::MainWindow(QWidget* parent)
 
     refresh_timer_ = new QTimer(this);
     refresh_timer_->setInterval(750);
-    connect(refresh_timer_, &QTimer::timeout, this, [this] { refreshAnalysisViews(); });
+    connect(refresh_timer_, &QTimer::timeout, this, [this] {
+        if (capture_running_ && live_capture_session_) {
+            const auto now = std::chrono::system_clock::now().time_since_epoch();
+            const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+            if (now_us >= 0 && engine_.expire_idle_connections(
+                    static_cast<std::uint64_t>(now_us)) != 0U)
+                analysis_views_dirty_ = true;
+        }
+        if (analysis_views_dirty_) refreshAnalysisViews();
+    });
     refresh_timer_->start();
+    drain_timer_ = new QTimer(this);
+    drain_timer_->setInterval(10);
+    connect(drain_timer_, &QTimer::timeout, this, [this] { drainCaptureQueue(); });
 
     connect(packet_table_->selectionModel(), &QItemSelectionModel::currentRowChanged,
             this, [this](const QModelIndex& current, const QModelIndex&) { showPacket(current.row()); });
@@ -368,6 +381,7 @@ MainWindow::MainWindow(QWidget* parent)
 }
 
 MainWindow::~MainWindow() {
+    if (capture_queue_) capture_queue_->close();
     if (worker_ != nullptr && worker_->isRunning()) {
         worker_->requestStop();
         worker_->wait(1500);
@@ -375,6 +389,7 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (capture_queue_) capture_queue_->close();
     if (worker_ != nullptr && worker_->isRunning()) {
         worker_->requestStop();
         worker_->wait(1500);
@@ -390,20 +405,26 @@ void MainWindow::openCapture() {
     );
     if (path.isEmpty()) return;
 
+    capture_queue_ = std::make_shared<BoundedCaptureQueue>();
+    packet_ingest_failures_ = 0U;
+    capture_completion_received_ = false;
+    capture_completion_fatal_ = false;
+    capture_completion_message_.clear();
     engine_.clear();
+    live_capture_session_ = false;
     packet_model_->resetModel();
     packet_details_->clear();
     hex_view_->clear();
     refreshAnalysisViews();
-    worker_ = new CaptureWorker(CaptureWorker::Mode::OfflineFile, path.toStdString(), false, this);
-    connect(worker_, &CaptureWorker::packetCaptured, this, [this](const QByteArray& bytes, quint64 timestamp, quint32 wireLength, quint32 linkTypeValue, quint8 linkTypeNamespace, quint16 linuxPacketProtocol) {
-        handlePacket(bytes, timestamp, wireLength, linkTypeValue, linkTypeNamespace, linuxPacketProtocol);
-    });
+    capture_worker_finished_ = false;
+    worker_ = new CaptureWorker(CaptureWorker::Mode::OfflineFile, path.toStdString(), false,
+                                capture_queue_, this);
     connect(worker_, &CaptureWorker::captureCompleted, this, [this](const QString& error, bool fatal) {
         handleCaptureFinished(error, fatal);
     });
     connect(worker_, &QThread::finished, this, [this] { handleWorkerStopped(); });
     setCaptureRunning(true);
+    drain_timer_->start();
     statusBar()->showMessage(tr("Reading %1…").arg(path));
     worker_->start();
 }
@@ -416,21 +437,27 @@ void MainWindow::startLiveCapture() {
         return;
     }
 
+    capture_queue_ = std::make_shared<BoundedCaptureQueue>();
+    packet_ingest_failures_ = 0U;
+    capture_completion_received_ = false;
+    capture_completion_fatal_ = false;
+    capture_completion_message_.clear();
     engine_.clear();
+    live_capture_session_ = true;
     packet_model_->resetModel();
     packet_details_->clear();
     hex_view_->clear();
     refreshAnalysisViews();
+    capture_worker_finished_ = false;
     worker_ = new CaptureWorker(CaptureWorker::Mode::LiveInterface,
-                                interface_name.toStdString(), promiscuous_check_->isChecked(), this);
-    connect(worker_, &CaptureWorker::packetCaptured, this, [this](const QByteArray& bytes, quint64 timestamp, quint32 wireLength, quint32 linkTypeValue, quint8 linkTypeNamespace, quint16 linuxPacketProtocol) {
-        handlePacket(bytes, timestamp, wireLength, linkTypeValue, linkTypeNamespace, linuxPacketProtocol);
-    });
+                                interface_name.toStdString(), promiscuous_check_->isChecked(),
+                                capture_queue_, this);
     connect(worker_, &CaptureWorker::captureCompleted, this, [this](const QString& error, bool fatal) {
         handleCaptureFinished(error, fatal);
     });
     connect(worker_, &QThread::finished, this, [this] { handleWorkerStopped(); });
     setCaptureRunning(true);
+    drain_timer_->start();
     statusBar()->showMessage(tr("Capturing on %1…").arg(interface_name));
     worker_->start();
 }
@@ -452,6 +479,8 @@ void MainWindow::refreshInterfaces() {
 }
 
 void MainWindow::applyDisplayFilter() {
+    const auto* selected = packet_model_->packetAt(packet_table_->currentIndex().row());
+    const std::uint64_t selected_number = selected == nullptr ? 0U : selected->number;
     std::string error;
     const std::string filter = filter_edit_->text().trimmed().toStdString();
     if (!packet_model_->setDisplayFilter(filter, error)) {
@@ -461,53 +490,90 @@ void MainWindow::applyDisplayFilter() {
     statusBar()->showMessage(filter.empty()
         ? tr("Display filter cleared — showing all packets.")
         : tr("Display filter applied: %1").arg(filter_edit_->text()));
-    if (packet_model_->rowCount() > 0) packet_table_->selectRow(0);
+    const int selected_row = packet_model_->rowForPacketNumber(selected_number);
+    if (selected_row >= 0) packet_table_->selectRow(selected_row);
+    else if (packet_model_->rowCount() > 0) packet_table_->selectRow(0);
     else { packet_details_->clear(); hex_view_->clear(); }
 }
 
-void MainWindow::handlePacket(const QByteArray& bytes, quint64 timestampUs, quint32 wireLength,
-                              quint32 linkTypeValue, quint8 linkTypeNamespace,
-                              quint16 linuxPacketProtocol) {
-    wirescope::CapturedPacket packet;
-    packet.timestamp_us = static_cast<std::uint64_t>(timestampUs);
-    packet.wire_length = static_cast<std::uint32_t>(wireLength);
-    if (linkTypeNamespace == 0U) {
-        packet.link_type = wirescope::pcap_link_type(linkTypeValue);
-    } else if (linkTypeNamespace == 1U && linkTypeValue <= UINT16_MAX) {
-        packet.link_type = wirescope::linux_link_type(static_cast<std::uint16_t>(linkTypeValue),
-                                                      linuxPacketProtocol);
-    } else {
-        packet.link_type = wirescope::pcap_link_type(UINT32_MAX);
+void MainWindow::drainCaptureQueue() {
+    if (!capture_queue_) return;
+    const auto batch = capture_queue_->take(256U);
+    if (!batch.empty()) {
+        const auto* selected = packet_model_->packetAt(packet_table_->currentIndex().row());
+        const std::uint64_t selected_number = selected == nullptr ? 0U : selected->number;
+        const std::uint64_t first_number = engine_.next_packet_number();
+        std::uint64_t last_number = first_number;
+        for (const auto& packet : batch) {
+            handlePacket(packet);
+            last_number = engine_.next_packet_number() - 1U;
+        }
+        packet_model_->evictBefore(engine_.packets().empty()
+            ? engine_.next_packet_number() : engine_.packets().front().number);
+        const int selected_row = packet_model_->rowForPacketNumber(selected_number);
+        if (selected_row >= 0) packet_table_->selectRow(selected_row);
+        else if (selected_number != 0U) { packet_details_->clear(); hex_view_->clear(); }
+        packet_model_->appendPackets(first_number, last_number);
+        analysis_views_dirty_ = true;
+        packet_count_label_->setText(tr("%1 received · %2 analyzed · %3 retained · %4 evicted · %5 app dropped")
+            .arg(static_cast<qulonglong>(capture_queue_->received_packets()))
+            .arg(static_cast<qulonglong>(engine_.counters().packets_analyzed))
+            .arg(static_cast<qulonglong>(engine_.packets().size()))
+            .arg(static_cast<qulonglong>(engine_.counters().packet_records_evicted))
+            .arg(static_cast<qulonglong>(capture_queue_->dropped_packets())) +
+            (packet_ingest_failures_ == 0U ? QString{} : tr(" · %1 ingest failures")
+                .arg(static_cast<qulonglong>(packet_ingest_failures_))));
+        byte_count_label_->setText(tr("%1 analyzed wire bytes · %2 retained packet bytes")
+            .arg(static_cast<qulonglong>(engine_.total_wire_bytes()))
+            .arg(static_cast<qulonglong>(engine_.retained_packet_bytes())));
     }
-    const auto* begin = reinterpret_cast<const std::uint8_t*>(bytes.constData());
-    packet.bytes.assign(begin, begin + bytes.size());
-    const std::size_t packet_index = engine_.packets().size();
+    if (capture_queue_->closed() && capture_queue_->size() == 0U) {
+        drain_timer_->stop();
+        if (capture_queue_->dropped_packets() != 0U) {
+            statusBar()->showMessage(tr("Capture queue: %1 packets dropped before analysis (live overflow or packet larger than the queue byte budget); kernel drops are not measured here.")
+                .arg(static_cast<qulonglong>(capture_queue_->dropped_packets())));
+        }
+        if (analysis_views_dirty_) refreshAnalysisViews();
+        if (capture_worker_finished_ && capture_completion_received_) {
+            if (!capture_completion_message_.isEmpty()) {
+                statusBar()->showMessage(tr("Capture %1: %2")
+                    .arg(capture_completion_fatal_ ? tr("error") : tr("warning"),
+                         capture_completion_message_));
+                if (capture_completion_fatal_)
+                    QMessageBox::critical(this, tr("Capture could not be completed"),
+                                          capture_completion_message_);
+            } else {
+                statusBar()->showMessage(tr("Capture complete — %1 packets analyzed; %2 retained; %3 dropped before analysis.")
+                    .arg(static_cast<qulonglong>(engine_.counters().packets_analyzed))
+                    .arg(static_cast<qulonglong>(engine_.packets().size()))
+                    .arg(static_cast<qulonglong>(capture_queue_->dropped_packets())));
+            }
+            setCaptureRunning(false);
+        }
+    }
+}
+
+void MainWindow::handlePacket(wirescope::CapturedPacket packet) {
     if (!engine_.ingest(std::move(packet))) {
+        ++packet_ingest_failures_;
         statusBar()->showMessage(tr("Warning: packet could not be retained in memory."));
-        return;
     }
-    packet_model_->appendPacket(packet_index);
-    packet_count_label_->setText(tr("%1 packets").arg(static_cast<qulonglong>(engine_.packets().size())));
-    byte_count_label_->setText(tr("%1 bytes").arg(static_cast<qulonglong>(engine_.total_wire_bytes())));
 }
 
 void MainWindow::handleCaptureFinished(const QString& errorMessage, bool fatal) {
-    if (!errorMessage.isEmpty()) {
-        statusBar()->showMessage(tr("Capture %1: %2").arg(fatal ? tr("error") : tr("warning"), errorMessage));
-        if (fatal) QMessageBox::critical(this, tr("Capture could not be completed"), errorMessage);
-    } else {
-        statusBar()->showMessage(tr("Capture complete — %1 packets analyzed.").arg(static_cast<qulonglong>(engine_.packets().size())));
-    }
-    refreshAnalysisViews();
+    capture_completion_received_ = true;
+    capture_completion_fatal_ = fatal;
+    capture_completion_message_ = errorMessage;
+    drainCaptureQueue();
 }
 
 void MainWindow::handleWorkerStopped() {
-    setCaptureRunning(false);
+    capture_worker_finished_ = true;
     if (worker_ != nullptr) {
         worker_->deleteLater();
         worker_ = nullptr;
     }
-    refreshAnalysisViews();
+    drainCaptureQueue();
 }
 
 void MainWindow::showPacket(int row) {
@@ -866,8 +932,22 @@ void MainWindow::populateHexView(const wirescope::PacketRecord& record) {
 }
 
 void MainWindow::refreshAnalysisViews() {
-    connection_count_label_->setText(tr("%1 TCP connections").arg(static_cast<qulonglong>(engine_.tcp_connections().size())));
-    dns_count_label_->setText(tr("%1 DNS messages").arg(static_cast<qulonglong>(engine_.dns_messages().size())));
+    packet_count_label_->setText(tr("%1 received · %2 analyzed · %3 retained · %4 evicted · %5 app dropped")
+        .arg(static_cast<qulonglong>(capture_queue_ ? capture_queue_->received_packets() : 0U))
+        .arg(static_cast<qulonglong>(engine_.counters().packets_analyzed))
+        .arg(static_cast<qulonglong>(engine_.packets().size()))
+        .arg(static_cast<qulonglong>(engine_.counters().packet_records_evicted))
+        .arg(static_cast<qulonglong>(capture_queue_ ? capture_queue_->dropped_packets() : 0U)));
+    byte_count_label_->setText(tr("%1 analyzed wire bytes · %2 retained packet bytes")
+        .arg(static_cast<qulonglong>(engine_.total_wire_bytes()))
+        .arg(static_cast<qulonglong>(engine_.retained_packet_bytes())));
+    connection_count_label_->setText(tr("%1 active / %2 retained TCP connections (%3 history evictions)")
+        .arg(static_cast<qulonglong>(engine_.tcp_connections().active_size()))
+        .arg(static_cast<qulonglong>(engine_.tcp_connections().size()))
+        .arg(static_cast<qulonglong>(engine_.tcp_connections().history_evicted_count())));
+    dns_count_label_->setText(tr("%1 DNS messages retained (%2 evicted)")
+        .arg(static_cast<qulonglong>(engine_.dns_messages().size()))
+        .arg(static_cast<qulonglong>(engine_.counters().dns_observations_evicted)));
 
     const auto& connections = engine_.tcp_connections().connections();
     connections_table_->setRowCount(static_cast<int>(connections.size()));
@@ -946,6 +1026,7 @@ void MainWindow::refreshAnalysisViews() {
         }
     }
     statistics_widget_->setEngine(engine_);
+    analysis_views_dirty_ = false;
 }
 
 void MainWindow::setCaptureRunning(bool running) {

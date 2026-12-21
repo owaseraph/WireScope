@@ -10,5 +10,8 @@ int main(){PacketSummary p;p.captured_length=60;Ipv4Info ip;ip.source_address="1
  TcpStreamReassembler wrap;TcpInfo syn;syn.sequence_number=0xfffffffeU;syn.flags=0x02;wrap.observe(a,b,syn,{});
  TcpInfo segment;segment.sequence_number=2;segment.flags=0x18;std::array<std::uint8_t,2> end{'d','e'};wrap.observe(a,b,segment,end);
  segment.sequence_number=0xffffffffU;std::array<std::uint8_t,3> begin{'a','b','c'};wrap.observe(a,b,segment,begin);
- const auto& wb=wrap.streams()[0].payload;assert(wb.size()==5&&wb[0]=='a'&&wb[1]=='b'&&wb[2]=='c'&&wb[3]=='d'&&wb[4]=='e');
- std::cout<<"TCP tests passed\n";}
+  const auto& wb=wrap.streams()[0].payload;assert(wb.size()==5&&wb[0]=='a'&&wb[1]=='b'&&wb[2]=='c'&&wb[3]=='d'&&wb[4]=='e');
+  TcpConnectionTracker bounded_tracker;bounded_tracker.set_history_limits(2U,3U);PacketSummary next=p;auto next_ip=*next.ipv4;next_ip.source_address="192.0.2.3";next.ipv4=next_ip;bounded_tracker.observe(p,2000U);bounded_tracker.observe(next,3000U);PacketSummary third=next;auto third_ip=*third.ipv4;third_ip.source_address="192.0.2.4";third.ipv4=third_ip;bounded_tracker.observe(third,4000U);assert(bounded_tracker.active_size()==2U);assert(bounded_tracker.size()==2U);assert(bounded_tracker.history_evicted_count()==1U);
+  TcpConnectionTracker active_limit;active_limit.set_history_limits(10U,1U);active_limit.observe(p,1000U);active_limit.observe(next,2000U);assert(active_limit.active_size()==1U);assert(active_limit.size()==1U);assert(active_limit.active_limit_rejected_count()==1U);
+  TcpStreamReassembler bounded_streams;bounded_streams.set_history_limits(1U,5U);bounded_streams.observe(a,b,x,head,1000U);Endpoint c{"192.0.2.3",12345};bounded_streams.observe(c,b,x,tail,2000U);assert(bounded_streams.streams().size()==1U);assert(bounded_streams.retained_payload_bytes()<=5U);assert(bounded_streams.expire_idle(10'000U,1U)==1U);
+  std::cout<<"TCP tests passed\n";}

@@ -74,6 +74,10 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Preserve wireless framing and decoded wireless fields as structured packet data in CLI JSON/CSV exports.
 - Aggregate successfully parsed wireless frame type/subtype counts and per-BSSID packet, observed SSID-byte, available channel-frequency, and signal min/mean/max statistics in `AnalysisEngine`; show them in the GUI while keeping unavailable values explicit.
 - Preserve validated wireless device role and management/data relationship evidence in `AnalysisEngine`, including packet number, capture timestamp, roles, raw SSID bytes, response status/reason, and retry indication. Expose request attempts, successful/rejected response observations, unmatched responses, and teardown observations without claiming present association state.
+- Bound retained packet detail to 100,000 records or 128 MiB of captured packet bytes, whichever limit is reached first. Packet IDs remain monotonic; oldest retained detail is evicted, while lifetime analyzed-packet, wire-byte, protocol, timestamp-range and wireless-statistics aggregates remain independent of that window.
+- Bound parsed DNS history to 10,000 observations and a 16 MiB estimated owned-data budget; bound TCP connection history/active flows to 10,000/2,000, reassembled stream history to 2,000 streams and 64 MiB combined payload/pending bytes, and wireless BSSID/device/pair/evidence cardinalities to the public `AnalysisRetentionPolicy` defaults. New TCP flows are not tracked when the active-flow cap is full; omitted flows/high-cardinality wireless records and evicted histories have counters.
+- Apply a 10,000-observation / 16 MiB estimated owned-data budget to CLI DNS history as well; exports declare DNS history completeness and estimated retained bytes.
+- Keep the GUI capture handoff bounded to 1,024 queued packets and 16 MiB captured bytes. Offline PCAP reading backpressures; live capture rejects newest handoff packets and reports application-level drops separately from unknown kernel loss and retained-history eviction.
 - Report malformed/truncated packets defensively.
 - Stop live capture cleanly.
 
@@ -98,7 +102,7 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Inspect TCP connections and follow reassembled directional streams.
 - Inspect DNS observations and HTTP/TLS application-stream metadata.
 - Show packet/byte totals, capture duration, average rates, protocol distribution, top TCP conversations and traffic timeline.
-- Run capture reads in a worker thread. Captured packets are delivered to the GUI thread, where packet ingestion, decoding, and analysis currently run; this can affect responsiveness during high-rate captures.
+- Run capture reads in a worker thread. Packets pass through the bounded handoff and are ingested in batches on the GUI thread; retained packet rows are bounded by the shared engine policy and batch updates preserve packet IDs. Ingestion/decoding remain on the GUI thread and can still be a throughput limit.
 
 ### Reporting
 
@@ -144,8 +148,8 @@ Live capture requires `CAP_NET_RAW` in the active user/network namespace and may
 
 - Keep the GUI responsive during live capture.
 - Avoid repeated full-table rebuilds for every packet when a batched model update is appropriate.
-- Preserve bounded TCP stream reassembly limits. Packet history and overall analysis state currently have no retention limit.
-- Before adding long-running high-volume capture features, evaluate packet-history retention and expose a bounded capture/buffering policy rather than silently allowing unbounded memory growth.
+- Preserve global and per-stream TCP reassembly limits and independently cap capture history, protocol histories, wireless cardinalities, and handoff buffers. Byte budgets cover owned packet/payload data, not allocator overhead or every container node; count caps additionally bound metadata cardinality, so they are not an exact RSS ceiling.
+- Expose lifetime totals separately from retained detail and mark exports/views incomplete when packet or protocol history has been evicted.
 
 ### Maintainability
 
@@ -173,6 +177,7 @@ Live capture requires `CAP_NET_RAW` in the active user/network namespace and may
 - Existing display filters describe IP/transport packets and can match wireless frames only after recognized LLC/SNAP IPv4/IPv6 decapsulation. Wireless MAC/BSSID/SSID filters are not implemented. The CLI warns and skips wireless packets when an Ethernet-compiled libpcap BPF filter is active.
 - LLC/SNAP interpretation currently supports only RFC 1042 zero-OUI IPv4/IPv6. Encrypted data, bridge-tunnel SNAP and non-IP wireless payload analysis are not implemented.
 - There is no automated full GUI workflow test target; the offscreen `statistics_widget_tests` target covers wireless Statistics widget population when Qt is available. Additional unregistered test sources are not part of the standard CTest run.
+- Captures are summarized using finite default history limits. GUI packet detail is a rolling window; packet-level DNS navigation is unavailable after the referring packet is evicted. CLI retains at most 100,000 packet summaries by default (configurable with `--history-packets`); JSON declares whether that packet history is complete and CSV contains retained summaries only. TCP/DNS CLI histories are also bounded.
 
 ## 7. Wireless analysis status
 

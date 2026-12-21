@@ -111,8 +111,8 @@ Prioritize **wireless device and management relationships** over adding a CLI du
 
 **Status: Planned.**
 
-- Review capture-history memory growth; add a configurable bounded packet retention policy for long-running live captures.
-- Add GUI tests for model updates, selection, filtering, stream dialogs and worker shutdown where practical.
+- **Capture history, memory management and long-running reliability: implemented and verified on the current feature branch.** `AnalysisEngine` uses 100,000 packet / 128 MiB captured-byte rolling history by default with lifetime counters independent from retention; DNS, TCP and wireless state have separate cardinality/history budgets. The CLI defaults to 100,000 packet summaries and exposes `--history-packets`; exports identify retained scope. GUI packets use a bounded 1,024-packet / 16 MiB handoff, backpressure offline file reads, reject newest live overflow and batch model updates/removals. Core and Qt tests exercise sustained input, queue bounds, offline worker delivery and model notifications.
+- Add further GUI tests for selection details, stream dialogs and worker shutdown where practical.
 - Improve PCAPNG support and multi-datalink capture only after the datalink abstraction is stable.
 - Improve filter grammar while preserving clear, testable semantics.
 - Add packaging/install targets and application metadata for Linux desktop distribution.
