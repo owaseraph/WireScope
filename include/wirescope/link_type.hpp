@@ -29,6 +29,8 @@ struct LinkType {
 };
 
 inline constexpr PcapLinkType ethernet_pcap_link_type{1U};
+inline constexpr PcapLinkType ieee80211_pcap_link_type{105U};
+inline constexpr PcapLinkType radiotap_pcap_link_type{127U};
 // Linux UAPI ARPHRD_ETHER. It is a distinct namespace from PCAP LINKTYPE_ETHERNET.
 inline constexpr LinuxHardwareType linux_ethernet_hardware_type{1U};
 

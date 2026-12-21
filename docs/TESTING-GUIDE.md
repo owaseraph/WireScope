@@ -42,12 +42,12 @@ CMake registers nine portable CTest executables and adds `live_capture_tests` on
 
 | Test | Responsibility |
 |---|---|
-| `decoder_tests` | Ethernet/VLAN/IP/transport decoding and malformed packet behavior |
+| `decoder_tests` | Ethernet/VLAN/IP/transport plus raw 802.11/Radiotap dispatch, FCS trimming and malformed packet behavior |
 | `tcp_tests` | TCP analysis behavior |
 | `http_tests` | HTTP parser behavior |
 | `dns_tests` | DNS parser behavior |
 | `tls_tests` | TLS ClientHello parser behavior |
-| `analysis_engine_tests` | End-to-end ingestion using bundled captures and display-filter checks |
+| `analysis_engine_tests` | End-to-end Ethernet and wireless PCAP ingestion and display-filter checks |
 | `pcap_io_tests` | Classic PCAP link-type preservation |
 | `radiotap_tests` | Radiotap version, present bitmaps, field alignment, bounds and unsupported layouts |
 | `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements and malformed inputs |
@@ -127,19 +127,19 @@ Current implementation note: capture reads run in a worker thread, but packet in
 
 The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, Linux namespace collisions, separate captured/wire lengths and safe retention of unsupported link types. These checks are synthetic and require no capture privileges.
 
+`wireless-radiotap-demo.pcap` is a synthetic classic PCAP with LinkType 127. It contains a beacon with an SSID, channel frequency and signal-strength fields, followed by a truncated Radiotap record. `analysis_engine_tests` reads it through the actual PCAP reader and shared analysis engine.
+
+Wireless records do not satisfy the existing IP, transport-port or IP-host display filters. The CLI skips wireless records when a libpcap Ethernet BPF expression is active and prints a warning.
+
 On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks link metadata, distinct captured/wire lengths, receive errors, stop behavior and descriptor cleanup.
 
 ## 7. Implemented wireless parser tests
 
 `radiotap_tests` uses handcrafted bytes and verifies the bounded version 0 header parser, extended present bitmaps, known field layouts including TLV, alignment, truncation and explicit unsupported-field results. The parser does not decode IEEE 802.11 frames or interpret all Radiotap metadata.
 
-`ieee80211_tests` uses handcrafted bytes to check management/control/data classification, DS address roles, four-address and QoS header lengths, SSID extraction including empty SSIDs, and truncated or malformed input. The parser does not connect wireless frames to capture or analysis routing.
+`ieee80211_tests` uses handcrafted bytes to check management/control/data classification, DS address roles, four-address and QoS header lengths, SSID extraction including empty SSIDs, and truncated or malformed input. `decoder_tests` combines the parsers through explicit PCAP LinkType 105 and 127 routes and checks Radiotap offsets, FCS removal, metadata extraction and Ethernet separation.
 
-Remaining wireless parser tests must be handcrafted and deterministic:
-
-- Correct routing by datalink type (Ethernet vs Radiotap); never decode Radiotap bytes as Ethernet.
-
-These tests must not require a monitor-mode adapter, root, an access point or live radio traffic.
+Future Linux wireless routing tests must use syscall wrappers or other deterministic seams and must not require changing interface configuration. Offline parser and routing tests must not require a monitor-mode adapter, root, an access point or live radio traffic.
 
 Monitor-mode capture is planned to use an already configured monitor interface. Tests and application workflows must not automatically change interface mode or channel.
 

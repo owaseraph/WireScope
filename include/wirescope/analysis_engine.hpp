@@ -86,7 +86,4 @@ private:
     std::string& error
 );
 
-[[nodiscard]] std::string packet_protocol_name(const PacketSummary& packet);
-[[nodiscard]] std::string packet_info_string(const PacketSummary& packet);
-
 } // namespace wirescope

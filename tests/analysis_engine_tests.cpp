@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -82,6 +83,13 @@ void test_display_filter() {
     assert(!wirescope::packet_matches_filter(record, "udp", error));
     static_cast<void>(wirescope::packet_matches_filter(record, "port", error));
     assert(!error.empty());
+
+    wirescope::PacketRecord wireless;
+    wireless.decoded.wireless = wirescope::WirelessPacketInfo{};
+    assert(wirescope::packet_matches_filter(wireless, "", error));
+    assert(!wirescope::packet_matches_filter(wireless, "tcp", error));
+    assert(!wirescope::packet_matches_filter(wireless, "port 0", error));
+    assert(!wirescope::packet_matches_filter(wireless, "host 02:00:00:00:00:01", error));
 }
 
 void test_link_type_routing() {
@@ -102,14 +110,14 @@ void test_link_type_routing() {
 
     wirescope::AnalysisEngine unsupported_engine;
     wirescope::CapturedPacket unsupported;
-    unsupported.link_type = wirescope::pcap_link_type(0x8000007fU);
+    unsupported.link_type = wirescope::pcap_link_type(0x8000007eU);
     unsupported.bytes = {0xffU, 0xffU, 0xffU, 0xffU};
     unsupported.wire_length = 4U;
     assert(unsupported_engine.ingest(unsupported));
     const auto& record = unsupported_engine.packets().front();
     const auto* pcap_type = std::get_if<wirescope::PcapLinkType>(&record.captured.link_type.framing);
-    assert(pcap_type != nullptr && pcap_type->value == 0x8000007fU);
-    assert(record.decoded.parse_error == "unsupported PCAP link type 2147483775");
+    assert(pcap_type != nullptr && pcap_type->value == 0x8000007eU);
+    assert(record.decoded.parse_error == "unsupported PCAP link type 2147483774");
     assert(record.decoded.source_mac.empty());
     assert(!record.decoded.ipv4 && !record.decoded.ipv6);
 
@@ -133,7 +141,12 @@ void test_link_type_routing() {
     assert(radiotap_engine.ingest(radiotap));
     const auto& radiotap_record = radiotap_engine.packets().front();
     assert(radiotap_record.captured.bytes == radiotap.bytes);
-    assert(radiotap_record.decoded.parse_error == "unsupported PCAP link type 127");
+    assert(radiotap_record.decoded.wireless.has_value());
+    assert(radiotap_record.decoded.wireless->radiotap->status ==
+           wirescope::RadiotapParseStatus::Ok);
+    assert(radiotap_record.decoded.wireless->ieee80211->status ==
+           wirescope::Ieee80211ParseStatus::Truncated);
+    assert(radiotap_record.decoded.parse_error == "IEEE 802.11: truncated IEEE 802.11 frame control");
     assert(radiotap_record.decoded.source_mac.empty());
 
     wirescope::AnalysisEngine linux_engine;
@@ -174,6 +187,41 @@ void test_link_type_routing() {
     assert(!linux_ethernet_collision_engine.packets().front().decoded.source_mac.empty());
 }
 
+void test_wireless_radiotap_fixture_ingestion() {
+    wirescope::AnalysisEngine engine;
+    load_capture(std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-radiotap-demo.pcap", engine);
+    assert(engine.packets().size() == 2U);
+
+    const auto& beacon = engine.packets()[0U];
+    const auto* link_type = std::get_if<wirescope::PcapLinkType>(
+        &beacon.captured.link_type.framing);
+    assert(link_type != nullptr && link_type->value == 127U);
+    assert(beacon.captured.timestamp_us == 1'000'000U);
+    assert(beacon.captured.bytes.size() == beacon.captured.wire_length);
+    assert(beacon.decoded.wireless.has_value());
+    assert(beacon.decoded.wireless->ieee80211.has_value());
+    assert(beacon.decoded.wireless->ieee80211->status ==
+           wirescope::Ieee80211ParseStatus::Ok);
+    assert(beacon.decoded.wireless->ieee80211->ssid ==
+           std::vector<std::uint8_t>({'W', 'i', 'r', 'e', 'S', 'c', 'o', 'p', 'e'}));
+    assert(beacon.decoded.wireless->channel_frequency_mhz == 2412U);
+    assert(beacon.decoded.wireless->signal_dbm == -42);
+    assert(beacon.protocol == "802.11 Management");
+    assert(beacon.info.find("WireScope") != std::string::npos);
+    assert(beacon.decoded.source_mac.empty());
+    assert(beacon.decoded.destination_mac.empty());
+
+    const auto& truncated = engine.packets()[1U];
+    assert(truncated.captured.bytes.size() == 8U);
+    assert(truncated.captured.wire_length == 12U);
+    assert(truncated.decoded.wireless.has_value());
+    assert(truncated.decoded.wireless->radiotap->status ==
+           wirescope::RadiotapParseStatus::Truncated);
+    assert(!truncated.decoded.wireless->ieee80211.has_value());
+    assert(truncated.protocol == "802.11");
+    assert(truncated.info.find("Radiotap") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -182,5 +230,6 @@ int main() {
     test_tls_capture();
     test_display_filter();
     test_link_type_routing();
+    test_wireless_radiotap_fixture_ingestion();
     std::cout << "Analysis engine tests passed.\n";
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate small, deterministic Ethernet PCAP fixtures for WireScope demos."""
+"""Generate small, deterministic PCAP fixtures for WireScope demos."""
 from __future__ import annotations
 import argparse
 import ipaddress
@@ -33,12 +33,18 @@ def tcp(src_port: int, dst_port: int, seq: int, payload: bytes) -> bytes:
     hdr = struct.pack("!HHIIHHHH", src_port, dst_port, seq, 0, off_flags, 65535, 0, 0)
     return hdr + payload
 
-def write_pcap(path: Path, frames: list[tuple[int, bytes]]) -> None:
+def write_pcap(
+    path: Path,
+    frames: list[tuple[int, bytes]],
+    link_type: int = 1,
+    wire_lengths: list[int] | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
-        f.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, 1))
-        for ts, frame in frames:
-            f.write(struct.pack("<IIII", ts, 0, len(frame), len(frame)))
+        f.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, link_type))
+        for index, (ts, frame) in enumerate(frames):
+            wire_length = len(frame) if wire_lengths is None else wire_lengths[index]
+            f.write(struct.pack("<IIII", ts, 0, len(frame), wire_length))
             f.write(frame)
 
 def dns_query() -> bytes:
@@ -81,11 +87,48 @@ def make_tls(path: Path) -> None:
     frame = ethernet_ipv4("198.51.100.10", "198.51.100.20", 6, tcp(50000, 443, 1001, record))
     write_pcap(path, [(1, frame)])
 
+def make_wireless(path: Path) -> None:
+    # Radiotap v0: Channel (field 3) is 2-byte aligned at offset 8;
+    # dBm antenna signal (field 5) follows at offset 12. Header length is 13.
+    radiotap = struct.pack("<BBHI", 0, 0, 13, (1 << 3) | (1 << 5))
+    radiotap += struct.pack("<HHb", 2412, 0x00A0, -42)
+
+    broadcast = bytes.fromhex("ffffffffffff")
+    access_point = bytes.fromhex("0200000000aa")
+    # Beacon frame control, duration, receiver, transmitter, BSSID,
+    # sequence control, timestamp, beacon interval and capability.
+    beacon_header = struct.pack("<HH", 0x0080, 0)
+    beacon_header += broadcast + access_point + access_point
+    beacon_header += struct.pack("<H", 0x0010)
+    beacon_fixed = struct.pack("<QHH", 1_000_000, 100, 0x0001)
+    ssid = b"\x00\x09WireScope"
+    supported_rates = b"\x01\x04\x82\x84\x8b\x96"
+    beacon = radiotap + beacon_header + beacon_fixed + ssid + supported_rates
+
+    # Present bit 31 requires another bitmap word, which is absent from the
+    # declared and captured eight-byte header. The wire packet is longer.
+    truncated_radiotap = bytes.fromhex("0000080000000080")
+    write_pcap(
+        path,
+        [(1, beacon), (2, truncated_radiotap)],
+        link_type=127,
+        wire_lengths=[len(beacon), 12],
+    )
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", default="fixtures")
+    parser.add_argument(
+        "--wireless-only",
+        action="store_true",
+        help="write only the synthetic Radiotap/802.11 fixture",
+    )
     args = parser.parse_args()
     out = Path(args.output_dir)
+    if args.wireless_only:
+        make_wireless(out / "wireless-radiotap-demo.pcap")
+        print(f"Wrote wireless demo capture to {out.resolve()}")
+        return
     make_dns(out / "dns-demo.pcap")
     make_http(out / "http-demo.pcap")
     make_tls(out / "tls-clienthello-demo.pcap")

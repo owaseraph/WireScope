@@ -69,6 +69,88 @@ void set_parse_error(std::string& current_error, std::string_view new_error) {
            next_header == ipv6_destination_options;
 }
 
+[[nodiscard]] const RadiotapField* radiotap_field(const RadiotapHeader& header,
+                                                  std::uint16_t index) {
+    const auto field = std::find_if(header.fields.begin(), header.fields.end(),
+                                    [index](const RadiotapField& candidate) {
+                                        return candidate.index == index;
+                                    });
+    return field == header.fields.end() ? nullptr : &*field;
+}
+
+[[nodiscard]] std::uint16_t read_radiotap_u16(std::span<const std::uint8_t> bytes,
+                                              std::size_t offset) {
+    return static_cast<std::uint16_t>(bytes[offset]) |
+           static_cast<std::uint16_t>(
+               static_cast<std::uint16_t>(bytes[offset + 1U]) << 8U);
+}
+
+[[nodiscard]] PacketSummary decode_wireless(
+    std::span<const std::uint8_t> bytes,
+    std::size_t wire_length,
+    WirelessEncapsulation encapsulation
+) {
+    PacketSummary summary;
+    summary.captured_length = bytes.size();
+    summary.wire_length = wire_length;
+    WirelessPacketInfo wireless;
+    wireless.encapsulation = encapsulation;
+
+    std::span<const std::uint8_t> frame_bytes = bytes;
+    if (encapsulation == WirelessEncapsulation::Radiotap) {
+        wireless.radiotap = parse_radiotap(bytes);
+        const auto& radiotap = *wireless.radiotap;
+        if (radiotap.status != RadiotapParseStatus::Ok) {
+            summary.parse_error = "Radiotap: " + radiotap.error;
+            summary.wireless = std::move(wireless);
+            return summary;
+        }
+        if (radiotap.payload_offset > bytes.size()) {
+            summary.parse_error = "Radiotap payload offset exceeds captured bytes";
+            summary.wireless = std::move(wireless);
+            return summary;
+        }
+
+        if (const auto* channel = radiotap_field(radiotap, 3U);
+            channel != nullptr && channel->length >= 2U &&
+            has_bytes(bytes.first(radiotap.length), channel->offset, 2U)) {
+            wireless.channel_frequency_mhz = read_radiotap_u16(bytes, channel->offset);
+        }
+        if (const auto* signal = radiotap_field(radiotap, 5U);
+            signal != nullptr && signal->length >= 1U &&
+            has_bytes(bytes.first(radiotap.length), signal->offset, 1U)) {
+            const int raw_signal = static_cast<int>(bytes[signal->offset]);
+            wireless.signal_dbm = static_cast<std::int8_t>(
+                raw_signal < 128 ? raw_signal : raw_signal - 256);
+        }
+
+        frame_bytes = bytes.subspan(radiotap.payload_offset);
+        const auto* flags = radiotap_field(radiotap, 1U);
+        if (flags != nullptr && flags->length >= 1U &&
+            has_bytes(bytes.first(radiotap.length), flags->offset, 1U) &&
+            (bytes[flags->offset] & 0x10U) != 0U) {
+            // A truncated capture does not contain the actual trailing FCS;
+            // its last four captured bytes belong to the packet body.
+            if (bytes.size() == wire_length) {
+                if (frame_bytes.size() < 4U) {
+                    summary.parse_error =
+                        "Radiotap indicates an FCS, but the captured IEEE 802.11 frame is shorter than 4 bytes";
+                    summary.wireless = std::move(wireless);
+                    return summary;
+                }
+                frame_bytes = frame_bytes.first(frame_bytes.size() - 4U);
+            }
+        }
+    }
+
+    wireless.ieee80211 = parse_ieee80211_frame(frame_bytes);
+    if (wireless.ieee80211->status != Ieee80211ParseStatus::Ok) {
+        summary.parse_error = "IEEE 802.11: " + wireless.ieee80211->error;
+    }
+    summary.wireless = std::move(wireless);
+    return summary;
+}
+
 void decode_transport(
     std::span<const std::uint8_t> payload,
     std::uint8_t protocol,
@@ -602,12 +684,116 @@ PacketSummary decode_packet(LinkType link_type, std::span<const std::uint8_t> by
     summary.captured_length = bytes.size();
     summary.wire_length = wire_length;
     if (const auto* pcap = std::get_if<PcapLinkType>(&link_type.framing)) {
+        const auto base_type = base_pcap_link_type(*pcap);
+        if (base_type == base_pcap_link_type(radiotap_pcap_link_type)) {
+            return decode_wireless(bytes, wire_length, WirelessEncapsulation::Radiotap);
+        }
+        if (base_type == base_pcap_link_type(ieee80211_pcap_link_type)) {
+            return decode_wireless(bytes, wire_length, WirelessEncapsulation::RawIeee80211);
+        }
         summary.parse_error = "unsupported PCAP link type " + std::to_string(pcap->value);
     } else {
         const auto hardware = std::get<LinuxHardwareType>(link_type.framing);
         summary.parse_error = "unsupported Linux hardware type " + std::to_string(hardware.value);
     }
     return summary;
+}
+
+std::string packet_protocol_name(const PacketSummary& packet) {
+    if (packet.wireless) {
+        if (!packet.wireless->ieee80211 ||
+            packet.wireless->ieee80211->status != Ieee80211ParseStatus::Ok) {
+            return "802.11";
+        }
+        switch (packet.wireless->ieee80211->type) {
+            case Ieee80211FrameType::Management: return "802.11 Management";
+            case Ieee80211FrameType::Control: return "802.11 Control";
+            case Ieee80211FrameType::Data: return "802.11 Data";
+            case Ieee80211FrameType::Extension: return "802.11 Extension";
+        }
+        return "802.11";
+    }
+    if (packet.ipv4) {
+        switch (packet.ipv4->protocol) {
+            case protocol_tcp: return "TCP";
+            case protocol_udp: return "UDP";
+            case 1U: return "ICMP";
+            default: return "IPv4";
+        }
+    }
+    if (packet.ipv6) {
+        switch (packet.ipv6->upper_layer_protocol) {
+            case protocol_tcp: return "TCP";
+            case protocol_udp: return "UDP";
+            case 58U: return "ICMPv6";
+            default: return "IPv6";
+        }
+    }
+    return "OTHER";
+}
+
+std::string packet_info_string(const PacketSummary& packet) {
+    if (packet.wireless) {
+        if (!packet.parse_error.empty()) return packet.parse_error;
+        if (!packet.wireless->ieee80211) return "802.11 frame unavailable";
+
+        const auto& frame = *packet.wireless->ieee80211;
+        std::string info;
+        if (frame.type == Ieee80211FrameType::Management && frame.subtype == 8U) {
+            info = "Beacon";
+        } else if (frame.type == Ieee80211FrameType::Management && frame.subtype == 4U) {
+            info = "Probe request";
+        } else if (frame.type == Ieee80211FrameType::Management && frame.subtype == 5U) {
+            info = "Probe response";
+        } else {
+            info = "Frame type=" + std::to_string(static_cast<unsigned int>(frame.type)) +
+                   " subtype=" + std::to_string(frame.subtype);
+        }
+        if (frame.bssid) info += " BSSID=" + format_mac(*frame.bssid);
+        if (frame.ssid) {
+            info += " SSID bytes=" + std::to_string(frame.ssid->size());
+            if (frame.ssid->size() <= 32U) {
+                info += " [";
+                constexpr char hex[] = "0123456789abcdef";
+                for (const auto byte : *frame.ssid) {
+                    if (byte >= 0x20U && byte <= 0x7eU && byte != '\\' && byte != ']') {
+                        info += static_cast<char>(byte);
+                    } else {
+                        info += "\\x";
+                        info += hex[(byte >> 4U) & 0x0fU];
+                        info += hex[byte & 0x0fU];
+                    }
+                }
+                info += ']';
+            }
+        }
+        if (packet.wireless->channel_frequency_mhz) {
+            info += " " + std::to_string(*packet.wireless->channel_frequency_mhz) + " MHz";
+        }
+        if (packet.wireless->signal_dbm) {
+            info += " signal=" + std::to_string(static_cast<int>(*packet.wireless->signal_dbm)) + " dBm";
+        }
+        return info;
+    }
+
+    const TransportInfo* transport = nullptr;
+    if (packet.ipv4 && packet.ipv4->transport) transport = &*packet.ipv4->transport;
+    if (packet.ipv6 && packet.ipv6->transport) transport = &*packet.ipv6->transport;
+    if (transport != nullptr) {
+        if (const auto* tcp = std::get_if<TcpInfo>(transport)) {
+            return "TCP " + std::to_string(tcp->source_port) + " → " +
+                std::to_string(tcp->destination_port) + "  " + format_tcp_flags(tcp->flags) +
+                "  Seq=" + std::to_string(tcp->sequence_number);
+        }
+        if (const auto* udp = std::get_if<UdpInfo>(transport)) {
+            return "UDP " + std::to_string(udp->source_port) + " → " +
+                std::to_string(udp->destination_port) + "  Length=" + std::to_string(udp->length);
+        }
+    }
+    if (!packet.parse_error.empty()) return packet.parse_error;
+    if (packet.ipv4) return "IPv4 total length=" + std::to_string(packet.ipv4->total_length);
+    if (packet.ipv6) return "IPv6 payload length=" + std::to_string(packet.ipv6->payload_length);
+    return "Ethernet frame";
 }
 
 } // namespace wirescope

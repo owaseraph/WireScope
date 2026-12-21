@@ -8,6 +8,8 @@
 #include <vector>
 #include <variant>
 #include "wirescope/link_type.hpp"
+#include "wirescope/ieee80211_parser.hpp"
+#include "wirescope/radiotap_parser.hpp"
 
 namespace wirescope {
 
@@ -77,6 +79,19 @@ struct Ipv6Info {
     std::optional<TransportInfo> transport;
 };
 
+enum class WirelessEncapsulation {
+    RawIeee80211,
+    Radiotap,
+};
+
+struct WirelessPacketInfo {
+    WirelessEncapsulation encapsulation{WirelessEncapsulation::RawIeee80211};
+    std::optional<RadiotapHeader> radiotap;
+    std::optional<Ieee80211Frame> ieee80211;
+    std::optional<std::uint16_t> channel_frequency_mhz;
+    std::optional<std::int8_t> signal_dbm;
+};
+
 struct PacketSummary {
     std::size_t captured_length{};
     std::size_t wire_length{};
@@ -86,6 +101,7 @@ struct PacketSummary {
     std::vector<VlanTag> vlan_tags;
     std::optional<Ipv4Info> ipv4;
     std::optional<Ipv6Info> ipv6;
+    std::optional<WirelessPacketInfo> wireless;
     std::string parse_error;
 };
 
@@ -99,5 +115,7 @@ struct PacketSummary {
 [[nodiscard]] std::string format_ipv4(std::span<const std::uint8_t, 4> address);
 [[nodiscard]] std::string format_ipv6(std::span<const std::uint8_t, 16> address);
 [[nodiscard]] std::string format_tcp_flags(std::uint8_t flags);
+[[nodiscard]] std::string packet_protocol_name(const PacketSummary& packet);
+[[nodiscard]] std::string packet_info_string(const PacketSummary& packet);
 
 } // namespace wirescope

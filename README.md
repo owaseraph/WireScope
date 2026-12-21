@@ -156,16 +156,18 @@ Use `--quiet` to suppress per-packet console lines while retaining final analysi
 
 ## Demo captures
 
-Three tiny generated captures are included in `fixtures/`:
+Four tiny generated captures are included in `fixtures/`:
 
 - `dns-demo.pcap`: one DNS A query and response for `example.com`.
 - `http-demo.pcap`: one HTTP GET request and a Content-Length response.
 - `tls-clienthello-demo.pcap`: a TLS ClientHello containing SNI (`example.test`), ALPN (`h2`) and a TLS 1.3 supported-version offer.
+- `wireless-radiotap-demo.pcap`: a Radiotap beacon with SSID, channel and signal metadata, followed by a truncated Radiotap record.
 
 Regenerate them with:
 
 ```bash
 python tools/generate_demo_pcaps.py
+python tools/generate_demo_pcaps.py --wireless-only
 ```
 
 The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the development workflow were not present in the source bundle available for this packaging run, so they are not replaced with fabricated files. Place your original captures in the project directory to run the same manual checks:
@@ -177,13 +179,13 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Current limitations (not implemented)
 
-- The offline reader preserves classic PCAP network fields; the low 16-bit LinkType selects decoding while upper metadata bits remain preserved. Ethernet is the only decoded PCAP type. Other types are retained and marked unsupported. PCAPNG remains unsupported.
+- The offline reader preserves classic PCAP network fields; the low 16-bit LinkType selects decoding while upper metadata bits remain preserved. Ethernet, raw IEEE 802.11 (105), and Radiotap (127) PCAP types are decoded. Other types are retained and marked unsupported. PCAPNG remains unsupported.
 - `CapturedPacket` carries a distinct PCAP link type or Linux hardware type, plus Linux `sll_protocol` separately. Linux live capture obtains both from `sockaddr_ll`; the namespaces are not interchangeable.
 - Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
 - Live AF_PACKET receive uses a 256 KiB buffer and preserves wire length separately if a larger packet is truncated. Timeout setup failures are reported, and RAII closes the socket on every exit.
-- Bounded standalone parsers are available for version 0 Radiotap headers and supported IEEE 802.11 MAC frame headers, including management SSID elements. They do not interpret all Radiotap metadata or connect wireless packets to analysis. Wireless packet routing and Wi-Fi monitor-mode capture are not implemented.
+- Offline Radiotap and raw IEEE 802.11 frames are routed through the shared decoder and shown in CLI/GUI packet details. Available Radiotap channel frequency and signal strength are interpreted, and its FCS-present flag is honored. Other Radiotap values, raw-802.11 PCAP FCS metadata, several 802.11 control subtypes, wireless statistics and Linux monitor-interface capture are not implemented.
 - The built-in reader rejects capture records larger than 64 MiB.
-- The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. Live capture filtering is evaluated in user space.
+- The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. Its IP/transport filters do not match wireless frames. Ethernet-compiled libpcap BPF filters skip wireless packets with a warning. Live capture filtering is evaluated in user space.
 - TCP stream reconstruction cannot recover bytes sent before capture began. It retains directional streams independently and does not combine application requests and responses into a single transaction.
 - TCP reassembly buffers are bounded, but packet history and overall analysis state have no retention limit.
 - IP fragment reassembly is absent; fragmented transport datagrams are skipped by application analysis. DNS over TCP, DNS over TLS, and DNS over HTTPS are not decoded.
@@ -193,7 +195,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Planned features
 
-The next planned milestone is wireless packet routing, interpretation of supported Radiotap metadata, and shared-core integration for the standalone parsers. GUI presentation and monitor-mode capture follow. Initial monitor-mode capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
+The next planned milestone is Linux monitor-interface routing for Radiotap and raw 802.11 frames, followed by broader Radiotap metadata and wireless statistics. Live capture will use an already configured monitor interface. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
 
 ## Project layout
 
