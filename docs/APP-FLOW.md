@@ -59,7 +59,7 @@ Protocol tree   Hex/ASCII    Application metadata
 
 ### Capture controls
 
-- Open classic PCAP through a file dialog. Ethernet frames are decoded; unsupported link types remain visible with an explicit decode message.
+- Open classic PCAP through a file dialog. Ethernet frames are decoded using the base LinkType, while raw link metadata remains preserved; unsupported link types remain visible with an explicit decode message.
 - Select a listed Linux network interface.
 - Toggle promiscuous capture where supported.
 - Start and stop live capture.
@@ -163,6 +163,7 @@ The UI must handle these states explicitly:
 - Invalid display filter: show the parser error without clearing the packet list.
 - Malformed packet or protocol message: preserve the packet and show a decode/parse warning.
 - Capture stopped: preserve the captured data and statistics.
+- Live receive truncation: preserve the captured prefix and report captured length separately from wire length.
 
 ## 8. Planned wireless flow
 

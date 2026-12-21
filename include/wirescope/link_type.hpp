@@ -6,6 +6,7 @@
 namespace wirescope {
 
 struct PcapLinkType {
+    // The raw 32-bit PCAP network field, including any upper-bit FCS metadata.
     std::uint32_t value{};
     friend constexpr bool operator==(PcapLinkType, PcapLinkType) noexcept = default;
 };
@@ -31,6 +32,10 @@ inline constexpr PcapLinkType ethernet_pcap_link_type{1U};
 // Linux UAPI ARPHRD_ETHER. It is a distinct namespace from PCAP LINKTYPE_ETHERNET.
 inline constexpr LinuxHardwareType linux_ethernet_hardware_type{1U};
 
+[[nodiscard]] constexpr std::uint16_t base_pcap_link_type(PcapLinkType link_type) noexcept {
+    return static_cast<std::uint16_t>(link_type.value & 0xffffU);
+}
+
 [[nodiscard]] constexpr LinkType pcap_link_type(std::uint32_t value) noexcept {
     return LinkType{PcapLinkType{value}, {}};
 }
@@ -42,7 +47,7 @@ inline constexpr LinuxHardwareType linux_ethernet_hardware_type{1U};
 
 [[nodiscard]] constexpr bool is_ethernet(const LinkType& link_type) noexcept {
     if (const auto* pcap = std::get_if<PcapLinkType>(&link_type.framing))
-        return *pcap == ethernet_pcap_link_type;
+        return base_pcap_link_type(*pcap) == base_pcap_link_type(ethernet_pcap_link_type);
     return std::get<LinuxHardwareType>(link_type.framing) == linux_ethernet_hardware_type;
 }
 

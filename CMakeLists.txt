@@ -132,4 +132,20 @@ if(WIRESCOPE_BUILD_TESTS)
   wirescope_target(radiotap_tests)
   target_compile_options(radiotap_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
   add_test(NAME radiotap_tests COMMAND radiotap_tests)
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(live_capture_tests tests/live_capture_tests.cpp)
+    target_link_libraries(live_capture_tests PRIVATE WireScope::CaptureIO)
+    target_link_options(live_capture_tests PRIVATE
+      -Wl,--wrap=socket
+      -Wl,--wrap=bind
+      -Wl,--wrap=setsockopt
+      -Wl,--wrap=recvfrom
+      -Wl,--wrap=close
+      -Wl,--wrap=if_nametoindex
+    )
+    wirescope_target(live_capture_tests)
+    target_compile_options(live_capture_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    add_test(NAME live_capture_tests COMMAND live_capture_tests)
+  endif()
 endif()

@@ -54,12 +54,13 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 
 ### Capture and packet decoding
 
-- Read classic PCAP files and preserve the global link type on every captured packet.
+- Read classic PCAP files and preserve the raw global network field, including upper-bit metadata; use the low 16-bit LinkType value for decoder routing.
 - Decode Ethernet PCAP and Linux Ethernet live frames; retain unsupported link types with an explicit decode error.
 - Support little-endian and big-endian PCAP and microsecond/nanosecond timestamps.
-- On Linux, capture from a selected interface through `AF_PACKET` raw sockets and preserve the per-packet Linux hardware type reported by `sockaddr_ll`.
-- Enumerate interfaces and optionally request promiscuous mode.
+- On Linux, capture from a selected interface through `AF_PACKET` raw sockets and preserve the per-packet Linux hardware type and host-order protocol reported by `sockaddr_ll`.
+- Report captured and wire lengths separately when an AF_PACKET receive buffer truncates a frame; close the socket on all exits and fail if the receive timeout cannot be configured.
 - Parse version 0 Radiotap headers independently, including extended present bitmaps, field alignment and bounds checks for standard fields with known layouts.
+- Enumerate interfaces and optionally request promiscuous mode.
 - Decode Ethernet II, stacked 802.1Q/802.1ad VLAN tags, IPv4, IPv6, supported IPv6 extension headers, TCP and UDP.
 - Retain captured bytes and decoded metadata for GUI inspection.
 - Report malformed/truncated packets defensively.
@@ -145,9 +146,10 @@ Live capture needs suitable privileges, normally `CAP_NET_RAW` or root. Never ch
 
 ## 6. Known limitations / explicit non-goals for the current release
 
-- Classic PCAP link types are preserved, but Ethernet is the only decoded link type; PCAPNG is unsupported.
+- Classic PCAP network fields are preserved, with low 16 bits used as LinkType and high bits retained as metadata; Ethernet is the only decoded link type; PCAPNG is unsupported.
 - `CapturedPacket` carries a PCAP link type or Linux hardware type as distinct alternatives, plus Linux `sll_protocol` separately. These identifiers are not interchangeable. Unsupported hardware types are retained but not decoded.
 - Live capture is Linux-specific through `AF_PACKET`.
+- Live capture uses a fixed 256 KiB receive buffer; larger packets are retained with their truncated captured bytes and original wire length.
 - The built-in no-libpcap filter parser does not implement arbitrary BPF, parentheses or OR expressions.
 - IP fragment reassembly is not implemented; fragmented transport datagrams are skipped by application analysis.
 - DNS over TCP, DNS over TLS and DNS over HTTPS are not decoded.

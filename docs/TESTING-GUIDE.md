@@ -38,7 +38,7 @@ Qt is optional. If `qt6-base` is installed, CMake should configure `wirescope-gu
 
 ## 3. Current automated test targets
 
-CMake currently registers seven CTest executables:
+CMake registers eight portable CTest executables and adds `live_capture_tests` on Linux (nine tests on Linux):
 
 | Test | Responsibility |
 |---|---|
@@ -49,6 +49,8 @@ CMake currently registers seven CTest executables:
 | `tls_tests` | TLS ClientHello parser behavior |
 | `analysis_engine_tests` | End-to-end ingestion using bundled captures and display-filter checks |
 | `pcap_io_tests` | Classic PCAP link-type preservation |
+| `radiotap_tests` | Radiotap version, present bitmaps, field alignment, bounds and unsupported layouts |
+| `live_capture_tests` | AF_PACKET capture metadata, truncation, stop/error handling and cleanup using syscall doubles |
 
 Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is currently no automated GUI test target. GUI verification is covered by the manual checklist below.
 
@@ -122,21 +124,20 @@ Live capture permission checks must be performed by the developer. Do not add au
 
 Current implementation note: capture reads run in a worker thread, but packet ingestion, decoding, and analysis run on the GUI thread when delivered packets are handled. The live-capture checklist is a manual responsiveness check; it does not imply that all packet processing is off-thread.
 
-The analysis-engine tests also cover Ethernet routing and safe retention of unsupported link types. These checks are synthetic and require no capture privileges.
+The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, Linux namespace collisions, separate captured/wire lengths and safe retention of unsupported link types. These checks are synthetic and require no capture privileges.
 
-## 7. Planned wireless test requirements (not implemented)
+On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks link metadata, distinct captured/wire lengths, receive errors, stop behavior and descriptor cleanup.
 
-Wireless parser tests must be handcrafted and deterministic:
+## 7. Implemented Radiotap and planned 802.11 tests
 
-- Radiotap base header and variable-length present bitmap.
-- Radiotap field alignment and bounds checks.
-- Unknown/unsupported Radiotap fields.
-- Truncated Radiotap headers.
+`radiotap_tests` uses handcrafted bytes and verifies the bounded version 0 header parser, extended present bitmaps, known field layouts including TLV, alignment, truncation and explicit unsupported-field results. The parser does not decode IEEE 802.11 frames or interpret all Radiotap metadata.
+
+Remaining wireless parser tests must be handcrafted and deterministic:
+
 - IEEE 802.11 frame control parsing.
 - Management, control and data frame classification.
 - Address/BSSID selection for relevant frame types.
 - SSID information-element parsing, including hidden/empty SSIDs.
-- Channel/frequency and signal strength where metadata exists.
 - Malformed information-element lengths and truncated frames.
 - Correct routing by datalink type (Ethernet vs Radiotap); never decode Radiotap bytes as Ethernet.
 

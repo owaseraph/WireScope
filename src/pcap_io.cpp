@@ -22,6 +22,17 @@
 namespace wirescope { namespace {
 std::uint16_t rd16(const std::uint8_t* p,bool le){return le?std::uint16_t(p[0]|(std::uint16_t(p[1])<<8U)):std::uint16_t((std::uint16_t(p[0])<<8U)|p[1]);}
 std::uint32_t rd32(const std::uint8_t* p,bool le){return le?(std::uint32_t(p[0])|(std::uint32_t(p[1])<<8U)|(std::uint32_t(p[2])<<16U)|(std::uint32_t(p[3])<<24U)):(std::uint32_t(p[0])<<24U)|(std::uint32_t(p[1])<<16U)|(std::uint32_t(p[2])<<8U)|p[3];}
+#ifdef __linux__
+class SocketHandle {
+public:
+ explicit SocketHandle(int fd) noexcept : fd_(fd) {}
+ ~SocketHandle() { if(fd_>=0)close(fd_); }
+ SocketHandle(const SocketHandle&)=delete;
+ SocketHandle& operator=(const SocketHandle&)=delete;
+private:
+ int fd_;
+};
+#endif
 }
 bool read_pcap_file(const std::string& path,const PacketHandler& handler,std::string& error){
  std::ifstream f(path,std::ios::binary);if(!f){error="cannot open PCAP file: "+path;return false;}
@@ -58,14 +69,75 @@ std::vector<std::string> list_interfaces(){std::vector<std::string> out;
 }
 bool capture_live(const std::string& name,bool promiscuous,const PacketHandler& handler,const StopPredicate& should_stop,std::string& error){
 #ifdef __linux__
- const unsigned idx=if_nametoindex(name.c_str());if(idx==0U){error="unknown network interface: "+name;return false;}
- const int fd=socket(AF_PACKET,SOCK_RAW,htons(ETH_P_ALL));if(fd<0){error="could not open raw packet socket (try running with CAP_NET_RAW or sudo)";return false;}
- timeval timeout{0,250000};(void)setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));sockaddr_ll addr{};addr.sll_family=AF_PACKET;addr.sll_protocol=htons(ETH_P_ALL);addr.sll_ifindex=static_cast<int>(idx);
- if(bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0){error="could not bind raw socket to interface";close(fd);return false;}
- packet_mreq mr{};if(promiscuous){mr.mr_ifindex=static_cast<int>(idx);mr.mr_type=PACKET_MR_PROMISC;if(setsockopt(fd,SOL_PACKET,PACKET_ADD_MEMBERSHIP,&mr,sizeof(mr))<0){error="could not enable promiscuous mode";close(fd);return false;}}
- std::vector<std::uint8_t> buf(262144);while(!should_stop()){sockaddr_ll packet_address{};socklen_t address_length=sizeof(packet_address);const auto n=recvfrom(fd,buf.data(),buf.size(),0,reinterpret_cast<sockaddr*>(&packet_address),&address_length);if(n<0){if(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR)continue;error="raw packet receive failed";close(fd);return false;}if(address_length<sizeof(sockaddr_ll)||packet_address.sll_family!=AF_PACKET){error="raw packet receive returned invalid Linux link metadata";close(fd);return false;}CapturedPacket p;auto now=std::chrono::system_clock::now().time_since_epoch();p.timestamp_us=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());p.wire_length=static_cast<std::uint32_t>(n);p.link_type=linux_link_type(packet_address.sll_hatype,ntohs(packet_address.sll_protocol));p.bytes.assign(buf.begin(),buf.begin()+n);if(!handler(p))break;}
+ const unsigned idx=if_nametoindex(name.c_str());
+ if(idx==0U){error="unknown network interface: "+name;return false;}
+ if(idx>static_cast<unsigned>(std::numeric_limits<int>::max())){error="network interface index is out of range";return false;}
+
+ const int fd=socket(AF_PACKET,SOCK_RAW,htons(ETH_P_ALL));
+ if(fd<0){error="could not open raw packet socket (try running with CAP_NET_RAW or sudo)";return false;}
+ [[maybe_unused]] const SocketHandle socket_handle(fd);
+
+ timeval timeout{0,250000};
+ if(setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))<0){
+  error="could not set raw socket receive timeout";
+  return false;
+ }
+
+ sockaddr_ll addr{};
+ addr.sll_family=AF_PACKET;
+ addr.sll_protocol=htons(ETH_P_ALL);
+ addr.sll_ifindex=static_cast<int>(idx);
+ if(bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0){
+  error="could not bind raw socket to interface";
+  return false;
+ }
+
+ packet_mreq mr{};
+ if(promiscuous){
+  mr.mr_ifindex=static_cast<int>(idx);
+  mr.mr_type=PACKET_MR_PROMISC;
+  if(setsockopt(fd,SOL_PACKET,PACKET_ADD_MEMBERSHIP,&mr,sizeof(mr))<0){
+   error="could not enable promiscuous mode";
+   return false;
+  }
+ }
+
+ std::vector<std::uint8_t> buf(262144);
+ while(!should_stop()){
+  sockaddr_ll packet_address{};
+  socklen_t address_length=static_cast<socklen_t>(sizeof(packet_address));
+  const auto n=recvfrom(fd,buf.data(),buf.size(),MSG_TRUNC,
+                        reinterpret_cast<sockaddr*>(&packet_address),&address_length);
+  if(n<0){
+   const int receive_error=errno;
+   if(receive_error==EAGAIN||receive_error==EWOULDBLOCK||receive_error==EINTR)continue;
+   error="raw packet receive failed";
+   return false;
+  }
+  if(address_length!=static_cast<socklen_t>(sizeof(sockaddr_ll))||packet_address.sll_family!=AF_PACKET){
+   error="raw packet receive returned invalid Linux link metadata";
+   return false;
+  }
+  const auto received_length=static_cast<std::uintmax_t>(n);
+  if(received_length>static_cast<std::uintmax_t>(std::numeric_limits<std::uint32_t>::max())){
+   error="raw packet wire length exceeds the supported range";
+   return false;
+  }
+
+  const auto captured_length=static_cast<std::size_t>(
+      std::min(received_length,static_cast<std::uintmax_t>(buf.size())));
+  CapturedPacket p;
+  const auto now=std::chrono::system_clock::now().time_since_epoch();
+  p.timestamp_us=static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+  p.wire_length=static_cast<std::uint32_t>(received_length);
+  p.link_type=linux_link_type(packet_address.sll_hatype,ntohs(packet_address.sll_protocol));
+  const auto end=buf.begin()+static_cast<std::vector<std::uint8_t>::difference_type>(captured_length);
+  p.bytes.assign(buf.begin(),end);
+  if(!handler(p))break;
+ }
+
  if(promiscuous) { (void)setsockopt(fd,SOL_PACKET,PACKET_DROP_MEMBERSHIP,&mr,sizeof(mr)); }
- close(fd);
  return true;
 #else
  (void)name;(void)promiscuous;(void)handler;(void)should_stop;error="live capture is currently supported on Linux only";return false;
