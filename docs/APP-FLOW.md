@@ -167,9 +167,9 @@ The UI must handle these states explicitly:
 
 ## 8. Planned wireless flow
 
-**Partially implemented.** A standalone bounded parser handles version 0 Radiotap headers and known standard field layouts. It does not yet decode IEEE 802.11 frames or change the packet-analysis workflow. When Wi-Fi support is added:
+**Partially implemented.** Offline classic PCAP LinkTypes 105 and 127 route through the shared raw 802.11 and Radiotap-aware decoders. Packet details show supported frame type/subtype, address roles, SSID, channel frequency and signal strength. Linux wireless live capture and wireless statistics remain planned.
 
-The remaining sequence is to add focused 802.11 frame-control, address-role, and management information-element parsing (including SSID); route Ethernet and wireless frames to separate decoders through shared core APIs; then add GUI presentation and improve processing performance. Radiotap parsing has an independent deterministic test target. Use synthetic tests for all new 802.11 behavior before fixture and build verification.
+The remaining sequence is to route known Linux wireless hardware types from an already configured monitor interface, expand supported Radiotap metadata and add wireless statistics. Existing Ethernet and wireless decoders remain separate. Synthetic parser and PCAP tests require no radio hardware or privileges.
 
 ```text
 Choose an existing monitor-mode interface

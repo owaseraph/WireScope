@@ -286,13 +286,15 @@ bool packet_matches_filter(const PacketRecord& packet, const std::string& expres
                 const std::string value = words[index++];
                 std::uint16_t port = 0U;
                 if (!parse_port(value, port)) { error = "invalid port: " + value; return false; }
-                if (term == "src" && source_port != port) matches = false;
-                if (term == "dst" && destination_port != port) matches = false;
+                if (packet.decoded.wireless ||
+                    (term == "src" && source_port != port) ||
+                    (term == "dst" && destination_port != port)) matches = false;
             } else if (term == "port") {
                 const std::string value = words[index++];
                 std::uint16_t port = 0U;
                 if (!parse_port(value, port)) { error = "invalid port: " + value; return false; }
-                if (source_port != port && destination_port != port) matches = false;
+                if (packet.decoded.wireless ||
+                    (source_port != port && destination_port != port)) matches = false;
             } else {
                 const std::string& address = words[index++];
                 if (packet.source.address != address && packet.destination.address != address) matches = false;
@@ -303,45 +305,6 @@ bool packet_matches_filter(const PacketRecord& packet, const std::string& expres
         }
     }
     return matches;
-}
-
-std::string packet_protocol_name(const PacketSummary& packet) {
-    if (packet.ipv4) {
-        switch (packet.ipv4->protocol) {
-            case 6U: return "TCP";
-            case 17U: return "UDP";
-            case 1U: return "ICMP";
-            default: return "IPv4";
-        }
-    }
-    if (packet.ipv6) {
-        switch (packet.ipv6->upper_layer_protocol) {
-            case 6U: return "TCP";
-            case 17U: return "UDP";
-            case 58U: return "ICMPv6";
-            default: return "IPv6";
-        }
-    }
-    return "OTHER";
-}
-
-std::string packet_info_string(const PacketSummary& packet) {
-    const auto* transport = transport_of(packet);
-    if (transport != nullptr) {
-        if (const auto* tcp = std::get_if<TcpInfo>(transport)) {
-            return "TCP " + std::to_string(tcp->source_port) + " → " +
-                std::to_string(tcp->destination_port) + "  " + format_tcp_flags(tcp->flags) +
-                "  Seq=" + std::to_string(tcp->sequence_number);
-        }
-        if (const auto* udp = std::get_if<UdpInfo>(transport)) {
-            return "UDP " + std::to_string(udp->source_port) + " → " +
-                std::to_string(udp->destination_port) + "  Length=" + std::to_string(udp->length);
-        }
-    }
-    if (!packet.parse_error.empty()) return packet.parse_error;
-    if (packet.ipv4) return "IPv4 total length=" + std::to_string(packet.ipv4->total_length);
-    if (packet.ipv6) return "IPv6 payload length=" + std::to_string(packet.ipv6->payload_length);
-    return "Ethernet frame";
 }
 
 } // namespace wirescope

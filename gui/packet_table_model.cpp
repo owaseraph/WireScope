@@ -40,12 +40,19 @@ QVariant PacketTableModel::data(const QModelIndex& index, int role) const {
     }
     if (role != Qt::DisplayRole) return {};
 
-    const QString source = record->source.address.empty()
+    QString source = record->source.address.empty()
         ? QStringLiteral("—")
         : QString::fromStdString(wirescope::endpoint_string(record->source));
-    const QString destination = record->destination.address.empty()
+    QString destination = record->destination.address.empty()
         ? QStringLiteral("—")
         : QString::fromStdString(wirescope::endpoint_string(record->destination));
+    if (record->decoded.wireless && record->decoded.wireless->ieee80211) {
+        const auto& frame = *record->decoded.wireless->ieee80211;
+        if (record->source.address.empty() && frame.transmitter)
+            source = QString::fromStdString(wirescope::format_mac(*frame.transmitter));
+        if (record->destination.address.empty() && frame.receiver)
+            destination = QString::fromStdString(wirescope::format_mac(*frame.receiver));
+    }
 
     const auto timestamp_ms = static_cast<qint64>(record->captured.timestamp_us / 1000U);
     const auto remaining_us = record->captured.timestamp_us % 1000U;

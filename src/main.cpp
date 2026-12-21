@@ -38,6 +38,7 @@ struct PacketFilter {
 #ifdef WIRESCOPE_HAS_LIBPCAP
     bpf_program compiled{};
     bool has_compiled{};
+    mutable bool warned_wireless_bpf{};
     ~PacketFilter() { if (has_compiled) pcap_freecode(&compiled); }
     bool compile_bpf(const std::string& expression, std::string& error) {
         pcap_t* dead = pcap_open_dead(DLT_EN10MB, 262144);
@@ -49,7 +50,14 @@ struct PacketFilter {
         return has_compiled;
     }
     bool matches(const wirescope::PacketSummary& p, const wirescope::CapturedPacket& raw) const {
-        if (!wirescope::is_ethernet(raw.link_type)) return true;
+        if (!wirescope::is_ethernet(raw.link_type) && !p.wireless) return true;
+        if (p.wireless && has_compiled) {
+            if (!warned_wireless_bpf) {
+                std::cerr << "Warning: libpcap BPF filters are Ethernet-specific; wireless packets are skipped.\n";
+                warned_wireless_bpf = true;
+            }
+            return false;
+        }
         if (has_compiled) {
             pcap_pkthdr h{};
             h.caplen = static_cast<bpf_u_int32>(raw.bytes.size());
@@ -60,7 +68,7 @@ struct PacketFilter {
         }
 #else
     bool matches(const wirescope::PacketSummary& p, const wirescope::CapturedPacket& raw) const {
-        if (!wirescope::is_ethernet(raw.link_type)) return true;
+        if (!wirescope::is_ethernet(raw.link_type) && !p.wireless) return true;
 #endif
         const auto* v4=p.ipv4?&*p.ipv4:nullptr;const auto* v6=p.ipv6?&*p.ipv6:nullptr;
         const std::string src=v4?v4->source_address:(v6?v6->source_address:"");
@@ -75,7 +83,7 @@ struct PacketFilter {
             if(t.kind=="ip"&&!v4) return false;
             if(t.kind=="ip6"&&!v6) return false;
             if(t.kind=="icmp6"&&proto!=58U)return false;
-            if(t.kind=="port"||t.kind=="srcport"||t.kind=="dstport") {unsigned n=0;auto [e,ec]=std::from_chars(t.value.data(),t.value.data()+t.value.size(),n);if(ec!=std::errc{}||e!=t.value.data()+t.value.size()||n>65535U)return false;const auto port=static_cast<std::uint16_t>(n);if(t.kind=="port"&&sp!=port&&dp!=port)return false;if(t.kind=="srcport"&&sp!=port)return false;if(t.kind=="dstport"&&dp!=port)return false;}
+            if(t.kind=="port"||t.kind=="srcport"||t.kind=="dstport") {if(p.wireless)return false;unsigned n=0;auto [e,ec]=std::from_chars(t.value.data(),t.value.data()+t.value.size(),n);if(ec!=std::errc{}||e!=t.value.data()+t.value.size()||n>65535U)return false;const auto port=static_cast<std::uint16_t>(n);if(t.kind=="port"&&sp!=port&&dp!=port)return false;if(t.kind=="srcport"&&sp!=port)return false;if(t.kind=="dstport"&&dp!=port)return false;}
             if(t.kind=="host"&&src!=t.value&&dst!=t.value)return false;
         }return true;
     }
@@ -86,7 +94,7 @@ bool parse_duration(std::string s,std::uint64_t& us){std::uint64_t mult=1000000;
 void usage(const char* exe){std::cout<<"WireScope — C++20 packet analyzer\n\nUsage: "<<exe<<" [options] <capture.pcap>\n\nOptions:\n  -r, --read FILE          Read classic PCAP file\n  -i, --interface NAME    Live capture on Linux interface\n      --list-interfaces   List network interfaces\n      --filter EXPR       Filter: tcp, udp, ip, ip6, icmp6, port N,\n                          src/dst port N, host IP; combine with 'and'\n      --idle-timeout TIME TCP idle timeout (ms, s, m, h; default 300s)\n      --promiscuous       Enable promiscuous mode for live capture\n      --no-promiscuous    Disable promiscuous mode (default)\n      --export-json FILE  Write full analysis report as JSON\n      --export-csv FILE   Write packet summary as CSV\n      --quiet             Suppress per-packet console output\n  -h, --help              Show this help\n\nExamples:\n  "<<exe<<" tcp-test.pcap\n  "<<exe<<" --filter 'tcp and port 8080' tcp-test.pcap\n  "<<exe<<" -i lo --filter 'udp port 53'\n  "<<exe<<" capture.pcap --export-json report.json --export-csv packets.csv\n";}
 bool parse_args(int argc,char**argv,Options&o,std::string&err){for(int i=1;i<argc;++i){std::string a=argv[i];auto value=[&](std::string&dst){if(i+1>=argc){err="missing value after "+a;return false;}dst=argv[++i];return true;};if(a=="-h"||a=="--help")o.help=true;else if(a=="--list-interfaces")o.list_interfaces=true;else if(a=="--promiscuous")o.promiscuous=true;else if(a=="--no-promiscuous")o.promiscuous=false;else if(a=="--quiet")o.quiet=true;else if(a=="-r"||a=="--read"){if(!value(o.input))return false;}else if(a=="-i"||a=="--interface"){if(!value(o.interface_name))return false;}else if(a=="--filter"){if(!value(o.filter))return false;}else if(a=="--export-json"){if(!value(o.json_path))return false;}else if(a=="--export-csv"){if(!value(o.csv_path))return false;}else if(a=="--idle-timeout"){if(!value(o.timeout_label))return false;if(!parse_duration(o.timeout_label,o.timeout_us)){err="invalid idle timeout";return false;}}else if(!a.empty()&&a[0]=='-'){err="unknown option: "+a;return false;}else if(o.input.empty())o.input=a;else{err="more than one input capture was specified";return false;}}if(o.input.empty()&&o.interface_name.empty()&&!o.list_interfaces&&!o.help){err="specify a capture file or --interface";return false;}if(!o.input.empty()&&!o.interface_name.empty()){err="choose offline file or live interface, not both";return false;}return true;}
 
-struct PacketRow {std::uint64_t number{},timestamp{};std::size_t caplen{};std::uint32_t wirelen{};std::string src,dst,protocol,error;std::uint16_t sport{},dport{};};
+struct PacketRow {std::uint64_t number{},timestamp{};std::size_t caplen{};std::uint32_t wirelen{};std::string src,dst,protocol,error,info;std::uint16_t sport{},dport{};};
 struct DnsRow {wirescope::Endpoint src,dst;wirescope::DnsMessage message;};
 struct StreamAnalysis {std::size_t index{};wirescope::Endpoint src,dst;std::vector<wirescope::HttpMessage> http;std::optional<wirescope::TlsClientHello> tls;};
 struct Context {wirescope::TcpConnectionTracker tracker;wirescope::TcpStreamReassembler reassembler;std::vector<PacketRow> packets;std::vector<DnsRow> dns;std::uint64_t count{},timeout_us{300000000};PacketFilter filter;bool quiet{};};
@@ -107,9 +115,9 @@ std::optional<PayloadView> transport_payload(const wirescope::PacketSummary&p,st
  const auto captured=std::min(declared,frame.size()-po);
  return PayloadView{{sa,sp},{da,dp},frame.subspan(po,captured)};
 }
-std::string protocol_of(const wirescope::PacketSummary&p){if(p.ipv4){switch(p.ipv4->protocol){case 6:return"TCP";case 17:return"UDP";case 1:return"ICMP";default:return"IPv4";}}if(p.ipv6){switch(p.ipv6->upper_layer_protocol){case 6:return"TCP";case 17:return"UDP";case 58:return"ICMPv6";default:return"IPv6";}}return "OTHER";}
-void print_packet(const PacketRow&r,const wirescope::PacketSummary&p){std::cout<<'#'<<r.number<<"  ts="<<r.timestamp<<"us  caplen="<<r.caplen<<" wirelen="<<r.wirelen<<'\n';if(!r.error.empty()&&r.error.starts_with("unsupported "))std::cout<<"    Link      "<<r.error<<'\n';else std::cout<<"    Ethernet  "<<p.source_mac<<" -> "<<p.destination_mac<<"  ether=0x"<<std::hex<<p.ether_type<<std::dec<<'\n';if(p.ipv4)std::cout<<"    IPv4      "<<p.ipv4->source_address<<" -> "<<p.ipv4->destination_address<<"  ttl="<<unsigned(p.ipv4->ttl)<<"  protocol="<<unsigned(p.ipv4->protocol)<<'\n';if(p.ipv6)std::cout<<"    IPv6      "<<p.ipv6->source_address<<" -> "<<p.ipv6->destination_address<<"  hop_limit="<<unsigned(p.ipv6->hop_limit)<<"  payload="<<p.ipv6->payload_length<<" B\n";if(p.ipv4&&p.ipv4->transport){if(auto*t=std::get_if<wirescope::TcpInfo>(&*p.ipv4->transport))std::cout<<"    TCP       "<<t->source_port<<" -> "<<t->destination_port<<" flags="<<wirescope::format_tcp_flags(t->flags)<<" seq="<<t->sequence_number<<'\n';else if(auto*u=std::get_if<wirescope::UdpInfo>(&*p.ipv4->transport))std::cout<<"    UDP       "<<u->source_port<<" -> "<<u->destination_port<<" length="<<u->length<<'\n';}else if(p.ipv6&&p.ipv6->transport){if(auto*t=std::get_if<wirescope::TcpInfo>(&*p.ipv6->transport))std::cout<<"    TCP       "<<t->source_port<<" -> "<<t->destination_port<<" flags="<<wirescope::format_tcp_flags(t->flags)<<" seq="<<t->sequence_number<<'\n';else if(auto*u=std::get_if<wirescope::UdpInfo>(&*p.ipv6->transport))std::cout<<"    UDP       "<<u->source_port<<" -> "<<u->destination_port<<" length="<<u->length<<'\n';}if(!p.parse_error.empty()&&!p.parse_error.starts_with("unsupported "))std::cout<<"    Parse     "<<p.parse_error<<'\n';}
-bool process(Context&c,const wirescope::CapturedPacket& raw){const auto frame=std::span<const std::uint8_t>(raw.bytes);auto summary=wirescope::decode_packet(raw.link_type,frame,raw.wire_length);if(!c.filter.matches(summary,raw))return true;++c.count;c.tracker.observe(summary,raw.timestamp_us);PacketRow row;row.number=c.count;row.timestamp=raw.timestamp_us;row.caplen=frame.size();row.wirelen=raw.wire_length;row.protocol=protocol_of(summary);row.error=summary.parse_error;auto setip=[&](const std::string&s,const std::string&d){row.src=s;row.dst=d;};if(summary.ipv4)setip(summary.ipv4->source_address,summary.ipv4->destination_address);if(summary.ipv6)setip(summary.ipv6->source_address,summary.ipv6->destination_address);
+ std::string protocol_of(const wirescope::PacketSummary&p){return wirescope::packet_protocol_name(p);}
+ void print_packet(const PacketRow&r,const wirescope::PacketSummary&p){std::cout<<'#'<<r.number<<"  ts="<<r.timestamp<<"us  caplen="<<r.caplen<<" wirelen="<<r.wirelen<<'\n';if(p.wireless){std::cout<<"    "<<r.protocol<<"  "<<r.src<<" -> "<<r.dst<<"  "<<wirescope::packet_info_string(p)<<'\n';}else if(!r.error.empty()&&r.error.starts_with("unsupported "))std::cout<<"    Link      "<<r.error<<'\n';else std::cout<<"    Ethernet  "<<p.source_mac<<" -> "<<p.destination_mac<<"  ether=0x"<<std::hex<<p.ether_type<<std::dec<<'\n';if(p.ipv4)std::cout<<"    IPv4      "<<p.ipv4->source_address<<" -> "<<p.ipv4->destination_address<<"  ttl="<<unsigned(p.ipv4->ttl)<<"  protocol="<<unsigned(p.ipv4->protocol)<<'\n';if(p.ipv6)std::cout<<"    IPv6      "<<p.ipv6->source_address<<" -> "<<p.ipv6->destination_address<<"  hop_limit="<<unsigned(p.ipv6->hop_limit)<<"  payload="<<p.ipv6->payload_length<<" B\n";if(p.ipv4&&p.ipv4->transport){if(auto*t=std::get_if<wirescope::TcpInfo>(&*p.ipv4->transport))std::cout<<"    TCP       "<<t->source_port<<" -> "<<t->destination_port<<" flags="<<wirescope::format_tcp_flags(t->flags)<<" seq="<<t->sequence_number<<'\n';else if(auto*u=std::get_if<wirescope::UdpInfo>(&*p.ipv4->transport))std::cout<<"    UDP       "<<u->source_port<<" -> "<<u->destination_port<<" length="<<u->length<<'\n';}else if(p.ipv6&&p.ipv6->transport){if(auto*t=std::get_if<wirescope::TcpInfo>(&*p.ipv6->transport))std::cout<<"    TCP       "<<t->source_port<<" -> "<<t->destination_port<<" flags="<<wirescope::format_tcp_flags(t->flags)<<" seq="<<t->sequence_number<<'\n';else if(auto*u=std::get_if<wirescope::UdpInfo>(&*p.ipv6->transport))std::cout<<"    UDP       "<<u->source_port<<" -> "<<u->destination_port<<" length="<<u->length<<'\n';}if(!p.parse_error.empty()&&!p.parse_error.starts_with("unsupported ")&&!p.wireless)std::cout<<"    Parse     "<<p.parse_error<<'\n';}
+ bool process(Context&c,const wirescope::CapturedPacket& raw){const auto frame=std::span<const std::uint8_t>(raw.bytes);auto summary=wirescope::decode_packet(raw.link_type,frame,raw.wire_length);if(!c.filter.matches(summary,raw))return true;++c.count;c.tracker.observe(summary,raw.timestamp_us);PacketRow row;row.number=c.count;row.timestamp=raw.timestamp_us;row.caplen=frame.size();row.wirelen=raw.wire_length;row.protocol=protocol_of(summary);row.error=summary.parse_error;row.info=wirescope::packet_info_string(summary);auto setip=[&](const std::string&s,const std::string&d){row.src=s;row.dst=d;};if(summary.ipv4)setip(summary.ipv4->source_address,summary.ipv4->destination_address);if(summary.ipv6)setip(summary.ipv6->source_address,summary.ipv6->destination_address);if(summary.wireless&&summary.wireless->ieee80211){const auto& wireless_frame=*summary.wireless->ieee80211;if(wireless_frame.transmitter)row.src=wirescope::format_mac(*wireless_frame.transmitter);if(wireless_frame.receiver)row.dst=wirescope::format_mac(*wireless_frame.receiver);}
  if(auto tcp=transport_payload(summary,frame,true)){const auto* t=summary.ipv4&&summary.ipv4->transport?std::get_if<wirescope::TcpInfo>(&*summary.ipv4->transport):nullptr; if(!t&&summary.ipv6&&summary.ipv6->transport)t=std::get_if<wirescope::TcpInfo>(&*summary.ipv6->transport);if(t){row.sport=t->source_port;row.dport=t->destination_port;c.reassembler.observe(tcp->src,tcp->dst,*t,tcp->data,raw.timestamp_us);}}
  if(auto udp=transport_payload(summary,frame,false)){const auto* u=summary.ipv4&&summary.ipv4->transport?std::get_if<wirescope::UdpInfo>(&*summary.ipv4->transport):nullptr;if(!u&&summary.ipv6&&summary.ipv6->transport)u=std::get_if<wirescope::UdpInfo>(&*summary.ipv6->transport);if(u){row.sport=u->source_port;row.dport=u->destination_port;if((u->source_port==53||u->destination_port==53||u->source_port==5353||u->destination_port==5353)&&!udp->data.empty()){auto result=wirescope::parse_dns(udp->data);if(result)c.dns.push_back({udp->src,udp->dst,*result.message});}}}
  c.packets.push_back(row);if(!c.quiet)print_packet(row,summary);return true;}
@@ -156,6 +164,7 @@ void export_json(const std::string& path, const Context& c,
           << ",\"source\":" << json_escape(p.src)
           << ",\"destination\":" << json_escape(p.dst)
           << ",\"protocol\":" << json_escape(p.protocol)
+          << ",\"info\":" << json_escape(p.info)
           << ",\"source_port\":" << p.sport
           << ",\"destination_port\":" << p.dport
           << ",\"parse_error\":" << json_escape(p.error) << "}"
@@ -262,7 +271,7 @@ void export_json(const std::string& path, const Context& c,
     }
     f << "  ]\n}\n";
 }
-void export_csv(const std::string&path,const Context&c){std::ofstream f(path);if(!f)throw std::runtime_error("cannot write CSV report: "+path);f<<"number,timestamp_us,captured_length,wire_length,source,destination,protocol,source_port,destination_port,parse_error\n";for(const auto&p:c.packets)f<<p.number<<','<<p.timestamp<<','<<p.caplen<<','<<p.wirelen<<','<<csv_escape(p.src)<<','<<csv_escape(p.dst)<<','<<csv_escape(p.protocol)<<','<<p.sport<<','<<p.dport<<','<<csv_escape(p.error)<<'\n';}
+void export_csv(const std::string&path,const Context&c){std::ofstream f(path);if(!f)throw std::runtime_error("cannot write CSV report: "+path);f<<"number,timestamp_us,captured_length,wire_length,source,destination,protocol,info,source_port,destination_port,parse_error\n";for(const auto&p:c.packets)f<<p.number<<','<<p.timestamp<<','<<p.caplen<<','<<p.wirelen<<','<<csv_escape(p.src)<<','<<csv_escape(p.dst)<<','<<csv_escape(p.protocol)<<','<<csv_escape(p.info)<<','<<p.sport<<','<<p.dport<<','<<csv_escape(p.error)<<'\n';}
 }
 int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv,o,err)){std::cerr<<"Error: "<<err<<"\n\n";usage(argv[0]);return 2;}if(o.help){usage(argv[0]);return 0;}if(o.list_interfaces){for(const auto&i:wirescope::list_interfaces())std::cout<<i<<'\n';return 0;}Context c;c.timeout_us=o.timeout_us;c.quiet=o.quiet;if(!o.filter.empty()) {
 #ifdef WIRESCOPE_HAS_LIBPCAP

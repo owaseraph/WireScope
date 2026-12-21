@@ -589,6 +589,93 @@ void test_duplicate_ipv6_fragment_headers_are_reported() {
     assert(!result.ipv6->transport.has_value());
 }
 
+Bytes make_beacon_frame() {
+    Bytes frame{0x80U, 0U, 0U, 0U}; // Beacon frame control and duration.
+    frame.insert(frame.end(), {0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU});
+    const Bytes bssid{0x02U, 0U, 0U, 0U, 0xaaU, 0x01U};
+    frame.insert(frame.end(), bssid.begin(), bssid.end());
+    frame.insert(frame.end(), bssid.begin(), bssid.end());
+    frame.insert(frame.end(), {0U, 0U}); // Sequence control.
+    frame.insert(frame.end(), 8U, 0U);   // Timestamp.
+    frame.insert(frame.end(), {100U, 0U, 1U, 0U}); // Beacon interval and capability.
+    frame.insert(frame.end(), {0U, 9U, 'W', 'i', 'r', 'e', 'S', 'c', 'o', 'p', 'e'});
+    return frame;
+}
+
+void test_wireless_link_type_routing_and_radiotap_metadata() {
+    Bytes radiotap{0U, 0U, 13U, 0U, 0x28U, 0U, 0U, 0U,
+                   0x6cU, 0x09U, 0xa0U, 0U, 0xd6U};
+    const auto beacon = make_beacon_frame();
+    radiotap.insert(radiotap.end(), beacon.begin(), beacon.end());
+
+    const auto result = wirescope::decode_packet(
+        wirescope::pcap_link_type(0x2400007fU), radiotap, radiotap.size());
+    assert(result.parse_error.empty());
+    assert(result.wireless.has_value());
+    assert(result.wireless->encapsulation == wirescope::WirelessEncapsulation::Radiotap);
+    assert(result.wireless->radiotap.has_value());
+    assert(result.wireless->radiotap->payload_offset == 13U);
+    assert(result.wireless->ieee80211.has_value());
+    assert(result.wireless->ieee80211->status == wirescope::Ieee80211ParseStatus::Ok);
+    assert(result.wireless->ieee80211->type == wirescope::Ieee80211FrameType::Management);
+    assert(result.wireless->ieee80211->subtype == 8U);
+    assert(result.wireless->ieee80211->bssid ==
+           wirescope::MacAddress{0x02U, 0U, 0U, 0U, 0xaaU, 0x01U});
+    assert(result.wireless->ieee80211->ssid ==
+           Bytes({'W', 'i', 'r', 'e', 'S', 'c', 'o', 'p', 'e'}));
+    assert(result.wireless->channel_frequency_mhz == 2412U);
+    assert(result.wireless->signal_dbm == -42);
+    assert(result.source_mac.empty() && result.destination_mac.empty());
+    assert(!result.ipv4 && !result.ipv6);
+}
+
+void test_raw_80211_and_wireless_parse_failures() {
+    const auto beacon = make_beacon_frame();
+    const auto raw = wirescope::decode_packet(
+        wirescope::pcap_link_type(105U), beacon, beacon.size());
+    assert(raw.parse_error.empty());
+    assert(raw.wireless.has_value());
+    assert(raw.wireless->encapsulation == wirescope::WirelessEncapsulation::RawIeee80211);
+    assert(!raw.wireless->radiotap.has_value());
+    assert(raw.wireless->ieee80211->ssid ==
+           Bytes({'W', 'i', 'r', 'e', 'S', 'c', 'o', 'p', 'e'}));
+
+    const auto truncated_radiotap = wirescope::decode_packet(
+        wirescope::pcap_link_type(127U), Bytes{0U, 0U, 12U, 0U, 0U, 0U, 0U, 0x80U}, 12U);
+    assert(truncated_radiotap.wireless.has_value());
+    assert(truncated_radiotap.wireless->radiotap->status ==
+           wirescope::RadiotapParseStatus::Truncated);
+    assert(!truncated_radiotap.wireless->ieee80211.has_value());
+    assert(!truncated_radiotap.parse_error.empty());
+
+    const auto truncated_frame = wirescope::decode_packet(
+        wirescope::pcap_link_type(127U), Bytes{0U, 0U, 8U, 0U, 0U, 0U, 0U, 0U,
+                                               0x80U, 0U, 0U}, 11U);
+    assert(truncated_frame.wireless->ieee80211->status ==
+           wirescope::Ieee80211ParseStatus::Truncated);
+    assert(truncated_frame.parse_error.find("IEEE 802.11") != std::string::npos);
+
+    Bytes radiotap_with_fcs{0U, 0U, 9U, 0U, 0x02U, 0U, 0U, 0U, 0x10U};
+    radiotap_with_fcs.insert(radiotap_with_fcs.end(), beacon.begin(), beacon.end());
+    radiotap_with_fcs.insert(radiotap_with_fcs.end(), {0xdeU, 0xadU, 0xbeU, 0xefU});
+    const auto fcs_result = wirescope::decode_packet(
+        wirescope::pcap_link_type(127U), radiotap_with_fcs, radiotap_with_fcs.size());
+    assert(fcs_result.parse_error.empty());
+    assert(fcs_result.wireless->ieee80211->status == wirescope::Ieee80211ParseStatus::Ok);
+    assert(fcs_result.wireless->ieee80211->ssid ==
+           Bytes({'W', 'i', 'r', 'e', 'S', 'c', 'o', 'p', 'e'}));
+
+    Bytes truncated_fcs_capture{0U, 0U, 9U, 0U, 0x02U, 0U, 0U, 0U, 0x10U};
+    truncated_fcs_capture.insert(truncated_fcs_capture.end(), beacon.begin(), beacon.end());
+    const auto truncated_fcs_result = wirescope::decode_packet(
+        wirescope::pcap_link_type(127U), truncated_fcs_capture,
+        truncated_fcs_capture.size() + 4U);
+    assert(truncated_fcs_result.parse_error.empty());
+    assert(truncated_fcs_result.wireless->ieee80211->status ==
+           wirescope::Ieee80211ParseStatus::Ok);
+    assert(truncated_fcs_result.wire_length > truncated_fcs_result.captured_length);
+}
+
 } // namespace
 
 int main() {
@@ -628,6 +715,10 @@ int main() {
     test_non_initial_ipv6_fragment_skips_transport();
     test_ipv6_extension_header_exceeding_declared_payload_is_reported();
     test_duplicate_ipv6_fragment_headers_are_reported();
+
+    // Explicit offline wireless link-type routing.
+    test_wireless_link_type_routing_and_radiotap_metadata();
+    test_raw_80211_and_wireless_parse_failures();
 
     std::cout << "All decoder tests passed.\n";
 }

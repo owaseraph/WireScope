@@ -62,6 +62,54 @@ QString qstr(const std::string& value) {
     return QString::fromStdString(value);
 }
 
+QString radiotap_status_text(wirescope::RadiotapParseStatus status) {
+    switch (status) {
+        case wirescope::RadiotapParseStatus::Ok: return QObject::tr("OK");
+        case wirescope::RadiotapParseStatus::Truncated: return QObject::tr("Truncated");
+        case wirescope::RadiotapParseStatus::InvalidHeader: return QObject::tr("Invalid header");
+        case wirescope::RadiotapParseStatus::UnsupportedField: return QObject::tr("Unsupported field layout");
+    }
+    return QObject::tr("Unknown status");
+}
+
+QString ieee80211_status_text(wirescope::Ieee80211ParseStatus status) {
+    switch (status) {
+        case wirescope::Ieee80211ParseStatus::Ok: return QObject::tr("OK");
+        case wirescope::Ieee80211ParseStatus::Truncated: return QObject::tr("Truncated");
+        case wirescope::Ieee80211ParseStatus::InvalidFrame: return QObject::tr("Invalid frame");
+        case wirescope::Ieee80211ParseStatus::MalformedInformationElement:
+            return QObject::tr("Malformed information element");
+        case wirescope::Ieee80211ParseStatus::UnsupportedFrame: return QObject::tr("Unsupported frame");
+    }
+    return QObject::tr("Unknown status");
+}
+
+QString ieee80211_type_text(wirescope::Ieee80211FrameType type) {
+    switch (type) {
+        case wirescope::Ieee80211FrameType::Management: return QObject::tr("Management");
+        case wirescope::Ieee80211FrameType::Control: return QObject::tr("Control");
+        case wirescope::Ieee80211FrameType::Data: return QObject::tr("Data");
+        case wirescope::Ieee80211FrameType::Extension: return QObject::tr("Extension");
+    }
+    return QObject::tr("Unknown");
+}
+
+QString escaped_ssid(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.empty()) return QObject::tr("<empty / hidden SSID>");
+
+    QString result;
+    for (const std::uint8_t byte : bytes) {
+        if (byte >= 0x20U && byte <= 0x7eU && byte != static_cast<std::uint8_t>('\\')) {
+            result += QChar(static_cast<ushort>(byte));
+        } else if (byte == static_cast<std::uint8_t>('\\')) {
+            result += QStringLiteral("\\\\");
+        } else {
+            result += QStringLiteral("\\x%1").arg(static_cast<unsigned int>(byte), 2, 16, QLatin1Char('0'));
+        }
+    }
+    return result;
+}
+
 QTreeWidgetItem* add_detail(QTreeWidget* tree, const QString& label, const QString& value,
                             QTreeWidgetItem* parent = nullptr) {
     auto* item = parent == nullptr
@@ -476,10 +524,61 @@ void MainWindow::populatePacketDetails(const wirescope::PacketRecord& record) {
     add_detail(packet_details_, tr("Original length"), tr("%1 bytes").arg(static_cast<qulonglong>(record.captured.wire_length)), frame);
 
     const auto& packet = record.decoded;
-    auto* ethernet = add_detail(packet_details_, tr("Ethernet II"), QString{});
-    add_detail(packet_details_, tr("Source MAC"), qstr(packet.source_mac), ethernet);
-    add_detail(packet_details_, tr("Destination MAC"), qstr(packet.destination_mac), ethernet);
-    add_detail(packet_details_, tr("EtherType"), QStringLiteral("0x%1").arg(static_cast<unsigned int>(packet.ether_type), 4, 16, QLatin1Char('0')), ethernet);
+    if (packet.wireless) {
+        const auto& wireless = *packet.wireless;
+        if (wireless.radiotap) {
+            const auto& radiotap = *wireless.radiotap;
+            auto* node = add_detail(packet_details_, tr("Radiotap"), QString{});
+            add_detail(packet_details_, tr("Status"), radiotap_status_text(radiotap.status), node);
+            add_detail(packet_details_, tr("Header length"), tr("%1 bytes").arg(static_cast<unsigned int>(radiotap.length)), node);
+            add_detail(packet_details_, tr("Payload offset"), tr("%1 bytes").arg(static_cast<qulonglong>(radiotap.payload_offset)), node);
+            add_detail(packet_details_, tr("Channel frequency"), wireless.channel_frequency_mhz
+                ? tr("%1 MHz").arg(static_cast<unsigned int>(*wireless.channel_frequency_mhz)) : tr("Unavailable"), node);
+            add_detail(packet_details_, tr("Signal strength"), wireless.signal_dbm
+                ? tr("%1 dBm").arg(static_cast<int>(*wireless.signal_dbm)) : tr("Unavailable"), node);
+            if (!radiotap.error.empty()) add_detail(packet_details_, tr("Parser detail"), qstr(radiotap.error), node);
+        }
+
+        if (wireless.ieee80211) {
+            const auto& frame = *wireless.ieee80211;
+            auto* node = add_detail(packet_details_, tr("IEEE 802.11"), QString{});
+            add_detail(packet_details_, tr("Status"), ieee80211_status_text(frame.status), node);
+            add_detail(packet_details_, tr("Type / subtype"), tr("%1 / %2")
+                .arg(ieee80211_type_text(frame.type)).arg(static_cast<unsigned int>(frame.subtype)), node);
+            add_detail(packet_details_, tr("Header length"), tr("%1 bytes").arg(static_cast<qulonglong>(frame.header_length)), node);
+            add_detail(packet_details_, tr("To DS"), frame.to_ds ? tr("Set") : tr("Not set"), node);
+            add_detail(packet_details_, tr("From DS"), frame.from_ds ? tr("Set") : tr("Not set"), node);
+            add_detail(packet_details_, tr("Protected"), frame.protected_frame ? tr("Set") : tr("Not set"), node);
+            add_detail(packet_details_, tr("Retry"), frame.retry ? tr("Set") : tr("Not set"), node);
+            add_detail(packet_details_, tr("More fragments"), frame.more_fragments ? tr("Set") : tr("Not set"), node);
+            add_detail(packet_details_, tr("Power management"), frame.power_management ? tr("Set") : tr("Not set"), node);
+            add_detail(packet_details_, tr("More data"), frame.more_data ? tr("Set") : tr("Not set"), node);
+            add_detail(packet_details_, tr("Order"), frame.order ? tr("Set") : tr("Not set"), node);
+
+            const auto add_mac = [&](const QString& label, const std::optional<wirescope::MacAddress>& address) {
+                add_detail(packet_details_, label, address
+                    ? qstr(wirescope::format_mac(*address)) : tr("Unavailable"), node);
+            };
+            add_mac(tr("Address 1"), frame.address1);
+            add_mac(tr("Address 2"), frame.address2);
+            add_mac(tr("Address 3"), frame.address3);
+            add_mac(tr("Address 4"), frame.address4);
+            add_mac(tr("Receiver"), frame.receiver);
+            add_mac(tr("Transmitter"), frame.transmitter);
+            add_mac(tr("BSSID"), frame.bssid);
+            const QString ssid_text = frame.ssid
+                ? escaped_ssid(*frame.ssid)
+                : frame.type == wirescope::Ieee80211FrameType::Management
+                    ? tr("Unavailable / not present") : tr("Not applicable");
+            add_detail(packet_details_, tr("SSID"), ssid_text, node);
+            if (!frame.error.empty()) add_detail(packet_details_, tr("Parser detail"), qstr(frame.error), node);
+        }
+    } else {
+        auto* ethernet = add_detail(packet_details_, tr("Ethernet II"), QString{});
+        add_detail(packet_details_, tr("Source MAC"), qstr(packet.source_mac), ethernet);
+        add_detail(packet_details_, tr("Destination MAC"), qstr(packet.destination_mac), ethernet);
+        add_detail(packet_details_, tr("EtherType"), QStringLiteral("0x%1").arg(static_cast<unsigned int>(packet.ether_type), 4, 16, QLatin1Char('0')), ethernet);
+    }
 
     for (std::size_t index = 0U; index < packet.vlan_tags.size(); ++index) {
         const auto& vlan = packet.vlan_tags[index];
