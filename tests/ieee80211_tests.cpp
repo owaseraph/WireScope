@@ -59,6 +59,41 @@ void test_management_frame_and_ssid() {
     assert(frame.ssid == std::vector<std::uint8_t>({'a', 0U, 'p'}));
 }
 
+void test_management_fixed_fields_and_probe_roles() {
+    auto response = make_management(1U, 6U);
+    response[26U] = 0U;
+    response[27U] = 0U;
+    const auto parsed_response = wirescope::parse_ieee80211_frame(response);
+    assert(parsed_response.status == Ieee80211ParseStatus::Ok);
+    assert(parsed_response.management_status_code == 0U);
+    assert(parsed_response.sequence_number == 0U);
+    assert(parsed_response.fragment_number == 0U);
+
+    auto authentication = make_management(11U, 6U);
+    authentication[24U] = 2U;
+    authentication[26U] = 3U;
+    authentication[28U] = 0U;
+    const auto parsed_authentication = wirescope::parse_ieee80211_frame(authentication);
+    assert(parsed_authentication.status == Ieee80211ParseStatus::Ok);
+    assert(parsed_authentication.authentication_algorithm == 2U);
+    assert(parsed_authentication.authentication_transaction == 3U);
+    assert(parsed_authentication.management_status_code == 0U);
+
+    auto wildcard_probe = make_management(4U, 0U);
+    wildcard_probe[16U] = 0xffU;
+    wildcard_probe[17U] = 0xffU;
+    wildcard_probe[18U] = 0xffU;
+    wildcard_probe[19U] = 0xffU;
+    wildcard_probe[20U] = 0xffU;
+    wildcard_probe[21U] = 0xffU;
+    const auto parsed_probe = wirescope::parse_ieee80211_frame(wildcard_probe);
+    assert(parsed_probe.status == Ieee80211ParseStatus::Ok);
+    assert(!parsed_probe.bssid.has_value());
+
+    const auto truncated_response = wirescope::parse_ieee80211_frame(make_management(1U, 5U));
+    assert(truncated_response.status == Ieee80211ParseStatus::Truncated);
+}
+
 void test_ssid_hidden_empty_and_malformed_elements() {
     const auto hidden = wirescope::parse_ieee80211_frame(
         make_management(4U, 0U, Bytes{0U, 0U}));
@@ -189,6 +224,7 @@ void test_flags_and_invalid_or_truncated_frames() {
 
 int main() {
     test_management_frame_and_ssid();
+    test_management_fixed_fields_and_probe_roles();
     test_ssid_hidden_empty_and_malformed_elements();
     test_data_address_roles_and_header_lengths();
     test_control_frame_classification_and_roles();

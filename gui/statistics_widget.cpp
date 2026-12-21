@@ -120,6 +120,38 @@ QString format_wireless_frequency_counts(
     return values.join(QStringLiteral(", "));
 }
 
+QString wireless_evidence_name(wirescope::WirelessEvidenceKind kind) {
+    using Kind = wirescope::WirelessEvidenceKind;
+    switch (kind) {
+    case Kind::BeaconAdvertisement: return QObject::tr("beacon advertisement");
+    case Kind::ProbeRequest: return QObject::tr("probe request");
+    case Kind::ProbeResponse: return QObject::tr("probe response");
+    case Kind::AssociationRequest: return QObject::tr("association request");
+    case Kind::AssociationResponseAccepted: return QObject::tr("association accepted");
+    case Kind::AssociationResponseRejected: return QObject::tr("association rejected");
+    case Kind::AuthenticationFrame: return QObject::tr("authentication frame");
+    case Kind::DisassociationNotice: return QObject::tr("disassociation notice");
+    case Kind::DeauthenticationNotice: return QObject::tr("deauthentication notice");
+    case Kind::DataToBssid: return QObject::tr("data to BSSID");
+    case Kind::DataFromBssid: return QObject::tr("data from BSSID");
+    }
+    return QObject::tr("unknown evidence");
+}
+
+QString wireless_relationship_state_name(wirescope::WirelessRelationshipState state) {
+    using State = wirescope::WirelessRelationshipState;
+    switch (state) {
+    case State::ObservedInteraction: return QObject::tr("observed interaction");
+    case State::AttemptIncomplete: return QObject::tr("attempt incomplete");
+    case State::AssociationAccepted: return QObject::tr("association accepted");
+    case State::AssociationRejected: return QObject::tr("association rejected");
+    case State::ResponseWithoutAttempt: return QObject::tr("response without attempt");
+    case State::ResponseAmbiguous: return QObject::tr("ambiguous response");
+    case State::TeardownObserved: return QObject::tr("teardown observed");
+    }
+    return QObject::tr("unknown state");
+}
+
 class MetricCard final : public QGroupBox {
 public:
     MetricCard(const QString& title, QLabel*& value, QWidget* parent = nullptr)
@@ -272,6 +304,34 @@ StatisticsWidget::StatisticsWidget(QWidget* parent) : QWidget(parent) {
     wireless_bssid_table_->setColumnWidth(4, 200);
     wireless_tabs->addTab(wireless_frame_table_, tr("Frame subtypes"));
     wireless_tabs->addTab(wireless_bssid_table_, tr("BSSID observations"));
+    auto* relationship_tabs = new QTabWidget(wireless_page);
+    wireless_relationship_table_ = new QTableWidget(relationship_tabs);
+    wireless_relationship_table_->setObjectName(QStringLiteral("wirelessRelationshipTable"));
+    wireless_relationship_table_->setColumnCount(6);
+    wireless_relationship_table_->setHorizontalHeaderLabels({
+        tr("Station"), tr("BSSID"), tr("Evidence"), tr("Packet"), tr("SSID bytes"), tr("Details")
+    });
+    wireless_relationship_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    wireless_relationship_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    wireless_relationship_table_->setAlternatingRowColors(true);
+    wireless_relationship_table_->verticalHeader()->setVisible(false);
+    wireless_relationship_table_->horizontalHeader()->setStretchLastSection(true);
+    wireless_relationship_table_->setWordWrap(false);
+    relationship_tabs->addTab(wireless_relationship_table_, tr("Evidence events"));
+    wireless_pair_table_ = new QTableWidget(relationship_tabs);
+    wireless_pair_table_->setObjectName(QStringLiteral("wirelessPairTable"));
+    wireless_pair_table_->setColumnCount(6);
+    wireless_pair_table_->setHorizontalHeaderLabels({
+        tr("Station"), tr("BSSID"), tr("Capture summary"), tr("First packet"),
+        tr("Last packet"), tr("Evidence count")
+    });
+    wireless_pair_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    wireless_pair_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    wireless_pair_table_->setAlternatingRowColors(true);
+    wireless_pair_table_->verticalHeader()->setVisible(false);
+    wireless_pair_table_->horizontalHeader()->setStretchLastSection(true);
+    relationship_tabs->addTab(wireless_pair_table_, tr("Station / BSSID summaries"));
+    wireless_tabs->addTab(relationship_tabs, tr("Device / management evidence"));
     wireless_layout->addWidget(wireless_tabs);
     detail_tabs_->addTab(wireless_page, tr("Wireless"));
     layout->addWidget(detail_tabs_, 2);
@@ -442,5 +502,61 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
             "Frame counts include successfully parsed 802.11 frames. BSSID totals and metadata include frames where those fields are available. Showing the %1 busiest BSSIDs of %2.")
             .arg(static_cast<qulonglong>(bssid_rows))
             .arg(static_cast<qulonglong>(wireless.bssids.size())));
+    }
+
+    const auto& evidence = engine.wireless_relationship_evidence();
+    constexpr std::size_t relationship_rows_limit = 1000U;
+    const std::size_t relationship_rows = std::min(evidence.size(), relationship_rows_limit);
+    if (evidence.size() < wireless_relationship_rows_rendered_) {
+        wireless_relationship_table_->setRowCount(0);
+        wireless_relationship_rows_rendered_ = 0U;
+    }
+    for (std::size_t index = wireless_relationship_rows_rendered_;
+         index < relationship_rows; ++index) {
+        const auto& item = evidence[index];
+        const auto mac = [](const std::optional<wirescope::MacAddress>& value) {
+            return value ? QString::fromStdString(wirescope::format_mac(*value)) : QStringLiteral("—");
+        };
+        const QString ssid = item.ssid ? format_ssid(*item.ssid) : QStringLiteral("—");
+        QString details;
+        if (item.status_code) details = tr("status %1").arg(*item.status_code);
+        if (item.reason_code) details = tr("reason %1").arg(*item.reason_code);
+        const std::array<QString, 6> values{
+            mac(item.station), mac(item.bssid), wireless_evidence_name(item.kind),
+            QString::number(static_cast<qulonglong>(item.packet_number)), ssid,
+            details.isEmpty() ? QStringLiteral("—") : details
+        };
+        const int row = wireless_relationship_table_->rowCount();
+        wireless_relationship_table_->insertRow(row);
+        for (int column = 0; column < static_cast<int>(values.size()); ++column) {
+            auto* cell = readonly_cell(values[static_cast<std::size_t>(column)]);
+            cell->setToolTip(values[static_cast<std::size_t>(column)]);
+            wireless_relationship_table_->setItem(row, column, cell);
+        }
+    }
+    wireless_relationship_rows_rendered_ = relationship_rows;
+    const auto& relationships = engine.wireless_relationships();
+    wireless_pair_table_->setRowCount(static_cast<int>(relationships.size()));
+    for (std::size_t index = 0U; index < relationships.size(); ++index) {
+        const auto& pair = relationships[index];
+        const auto packet = [](std::uint64_t number) {
+            return QString::number(static_cast<qulonglong>(number));
+        };
+        const std::array<QString, 6> values{
+            QString::fromStdString(wirescope::format_mac(pair.station)),
+            QString::fromStdString(wirescope::format_mac(pair.bssid)),
+            wireless_relationship_state_name(pair.state),
+            packet(pair.first_packet_number), packet(pair.last_packet_number),
+            packet(static_cast<std::uint64_t>(pair.evidence_packet_numbers.size()))
+        };
+        for (int column = 0; column < static_cast<int>(values.size()); ++column)
+            wireless_pair_table_->setItem(static_cast<int>(index), column,
+                readonly_cell(values[static_cast<std::size_t>(column)]));
+    }
+    if (evidence.size() > relationship_rows_limit) {
+        wireless_status_label_->setText(wireless_status_label_->text() + tr(
+            " Device / management evidence: showing the first %1 of %2 observations.")
+            .arg(static_cast<qulonglong>(relationship_rows_limit))
+            .arg(static_cast<qulonglong>(evidence.size())));
     }
 }

@@ -65,7 +65,11 @@ int main(int argc, char* argv[]) {
     const auto* bssid_table = widget.findChild<QTableWidget*>(QStringLiteral("wirelessBssidTable"));
     const auto* frame_table = widget.findChild<QTableWidget*>(QStringLiteral("wirelessFrameCountTable"));
     const auto* status = widget.findChild<QLabel*>(QStringLiteral("wirelessStatusLabel"));
-    assert(bssid_table != nullptr && frame_table != nullptr && status != nullptr);
+    const auto* relationship_table = widget.findChild<QTableWidget*>(
+        QStringLiteral("wirelessRelationshipTable"));
+    const auto* pair_table = widget.findChild<QTableWidget*>(QStringLiteral("wirelessPairTable"));
+    assert(bssid_table != nullptr && frame_table != nullptr && status != nullptr &&
+           relationship_table != nullptr && pair_table != nullptr);
 
     wirescope::AnalysisEngine engine;
     widget.setEngine(engine);
@@ -112,6 +116,9 @@ int main(int argc, char* argv[]) {
     assert(bssid_table->item(2, 4)->text() == QStringLiteral("—"));
     assert(status->text().contains(QStringLiteral("20")));
     assert(status->text().contains(QStringLiteral("25")));
+    assert(relationship_table->rowCount() == 45);
+    assert(relationship_table->item(0, 2)->text() == QStringLiteral("beacon advertisement"));
+    assert(pair_table->rowCount() == 0);
 
     std::cout << "Statistics widget tests passed.\n";
     return 0;

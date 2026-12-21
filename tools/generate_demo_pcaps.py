@@ -161,6 +161,37 @@ def make_wireless_raw(path: Path) -> None:
     write_pcap(path, [(1, beacon), (2, wireless_dns), (3, wireless_dns_ipv6),
                       (4, wireless_http_request), (5, wireless_http_response),
                       (6, malformed_data)],
+                link_type=105)
+
+def make_wireless_relationships(path: Path) -> None:
+    broadcast = bytes.fromhex("ffffffffffff")
+    ap = bytes.fromhex("0200000000b0")
+    station = bytes.fromhex("060000000010")
+    second_station = bytes.fromhex("060000000011")
+
+    def management(subtype: int, receiver: bytes, transmitter: bytes,
+                   bssid: bytes, sequence: int, body: bytes = b"",
+                   retry: bool = False) -> bytes:
+        control = (subtype << 4) | (0x0800 if retry else 0)
+        header = struct.pack("<HH", control, 0) + receiver + transmitter + bssid
+        return header + struct.pack("<H", sequence << 4) + body
+
+    ssid = b"Lab\x00\xff"
+    beacon = management(8, broadcast, ap, ap, 1,
+                        struct.pack("<QHH", 1_000_000, 100, 1) +
+                        b"\x00" + bytes([len(ssid)]) + ssid)
+    probe = management(4, broadcast, station, broadcast, 2,
+                       b"\x00" + bytes([len(ssid)]) + ssid)
+    probe_response = management(5, station, ap, ap, 3,
+                                struct.pack("<QHH", 1_000_100, 100, 1) +
+                                b"\x00" + bytes([len(ssid)]) + ssid)
+    association_body = struct.pack("<HH", 1, 10) + b"\x00" + bytes([len(ssid)]) + ssid
+    association_request = management(0, ap, station, ap, 4, association_body)
+    retry = management(0, ap, station, ap, 4, association_body, retry=True)
+    accepted = management(1, station, ap, ap, 5, struct.pack("<HHH", 1, 0, 0xc001))
+    pending = management(0, ap, second_station, ap, 6, association_body)
+    write_pcap(path, [(1, beacon), (2, probe), (3, probe_response),
+                      (4, association_request), (5, retry), (6, accepted), (7, pending)],
                link_type=105)
 
 def main() -> None:
@@ -186,6 +217,7 @@ def main() -> None:
         make_wireless_raw(out / "wireless-raw-80211-demo.pcap")
         print(f"Wrote raw 802.11 demo capture to {out.resolve()}")
         return
+    make_wireless_relationships(out / "wireless-relationships-demo.pcap")
     make_dns(out / "dns-demo.pcap")
     make_http(out / "http-demo.pcap")
     make_tls(out / "tls-clienthello-demo.pcap")

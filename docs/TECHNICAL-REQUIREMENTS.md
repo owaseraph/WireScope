@@ -73,6 +73,7 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Retain captured bytes and decoded metadata for GUI inspection.
 - Preserve wireless framing and decoded wireless fields as structured packet data in CLI JSON/CSV exports.
 - Aggregate successfully parsed wireless frame type/subtype counts and per-BSSID packet, observed SSID-byte, available channel-frequency, and signal min/mean/max statistics in `AnalysisEngine`; show them in the GUI while keeping unavailable values explicit.
+- Preserve validated wireless device role and management/data relationship evidence in `AnalysisEngine`, including packet number, capture timestamp, roles, raw SSID bytes, response status/reason, and retry indication. Expose request attempts, successful/rejected response observations, unmatched responses, and teardown observations without claiming present association state.
 - Report malformed/truncated packets defensively.
 - Stop live capture cleanly.
 
@@ -188,5 +189,6 @@ Wireless coverage and remaining work:
 7. ~~Add synthetic 802.11 parser tests and sample fixtures that do not require Wi-Fi hardware, root privileges or access points.~~ Implemented with handcrafted tests and a synthetic Radiotap PCAP fixture.
 8. ~~Surface wireless fields in the GUI packet details without breaking Ethernet packet views.~~ Implemented for offline wireless PCAPs and routed live packets.
 9. ~~Add deterministic shared wireless statistics and show frame subtype and per-BSSID observations in the GUI.~~ Implemented for successfully parsed frames and available metadata.
+10. Add packet-linked wireless device role and management evidence, validated association response status, incomplete request and unmatched response states, and an evidence table in the GUI. Evidence is capture-scoped and does not establish a current association.
 
 Detailed delivery phases are in `IMPLEMENTATION.md`.

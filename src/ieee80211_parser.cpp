@@ -178,7 +178,35 @@ Ieee80211Frame parse_ieee80211_frame(std::span<const std::uint8_t> bytes) {
 
     if (frame.type == Ieee80211FrameType::Management) {
         frame.transmitter = frame.address2;
-        frame.bssid = frame.address3;
+        if (frame.subtype != 4U || (frame.address3 &&
+            (frame.address3->front() & 0x01U) == 0U)) frame.bssid = frame.address3;
+        const std::uint16_t sequence_control = read_le16(bytes, 22U);
+        frame.sequence_number = static_cast<std::uint16_t>(sequence_control >> 4U);
+        frame.fragment_number = static_cast<std::uint8_t>(sequence_control & 0x0fU);
+        std::size_t required_length = 24U;
+        if (const auto ie_offset = management_ie_offset(frame.subtype); ie_offset)
+            required_length = *ie_offset;
+        if (frame.subtype == 10U || frame.subtype == 12U) required_length = 26U;
+        if (frame.subtype == 11U) required_length = 30U;
+        if (!has_bytes(bytes, 0U, required_length)) {
+            set_error(frame, Ieee80211ParseStatus::Truncated,
+                      "truncated fixed fields in management frame");
+            return frame;
+        }
+        switch (frame.subtype) {
+        case 1U: case 3U:
+            frame.management_status_code = read_le16(bytes, 26U);
+            break;
+        case 10U: case 12U:
+            frame.management_reason_code = read_le16(bytes, 24U);
+            break;
+        case 11U:
+            frame.authentication_algorithm = read_le16(bytes, 24U);
+            frame.authentication_transaction = read_le16(bytes, 26U);
+            frame.management_status_code = read_le16(bytes, 28U);
+            break;
+        default: break;
+        }
         if (const auto ie_offset = management_ie_offset(frame.subtype); ie_offset) {
             if (!has_bytes(bytes, 0U, *ie_offset)) {
                 set_error(frame, Ieee80211ParseStatus::Truncated,

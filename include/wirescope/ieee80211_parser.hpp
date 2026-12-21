@@ -41,6 +41,12 @@ struct Ieee80211Frame {
     bool protected_frame{};
     bool order{};
     std::size_t header_length{};
+    std::optional<std::uint16_t> sequence_number;
+    std::optional<std::uint8_t> fragment_number;
+    std::optional<std::uint16_t> management_status_code;
+    std::optional<std::uint16_t> management_reason_code;
+    std::optional<std::uint16_t> authentication_algorithm;
+    std::optional<std::uint16_t> authentication_transaction;
     std::optional<MacAddress> address1;
     std::optional<MacAddress> address2;
     std::optional<MacAddress> address3;
@@ -52,9 +58,9 @@ struct Ieee80211Frame {
     std::string error;
 };
 
-// Parses one 802.11 MAC frame. SSID information elements are read from
-// management frame subtypes with defined fixed fields. Address roles remain
-// empty when a frame type does not define them or they are ambiguous.
+// Parses one 802.11 MAC frame, including selected validated management fields.
+// Address roles remain empty when a frame type does not define them or they
+// are ambiguous.
 [[nodiscard]] Ieee80211Frame parse_ieee80211_frame(
     std::span<const std::uint8_t> bytes
 );
