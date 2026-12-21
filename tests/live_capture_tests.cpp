@@ -1,4 +1,5 @@
 #include "wirescope/decoder.hpp"
+#include "wirescope/analysis_engine.hpp"
 #include "wirescope/pcap_io.hpp"
 
 #include <algorithm>
@@ -132,6 +133,7 @@ void test_wireless_hardware_types_reach_shared_decoder() {
         state.receives.push_back(std::move(step));
 
         bool decoded = false;
+        wirescope::AnalysisEngine engine;
         wirescope::CaptureDiagnostic diagnostic;
         const bool ok = wirescope::capture_live("monitor0", false,
             [&](const wirescope::CapturedPacket& packet) {
@@ -145,6 +147,10 @@ void test_wireless_hardware_types_reach_shared_decoder() {
                 assert(summary.wireless->encapsulation == expected_encapsulation);
                 assert(summary.wireless->ieee80211->status ==
                        wirescope::Ieee80211ParseStatus::Ok);
+                assert(engine.ingest(packet));
+                assert(engine.packets().front().decoded.wireless->encapsulation ==
+                       expected_encapsulation);
+                assert(engine.packets().front().captured.link_type.linux_protocol.value == ETH_P_IP);
                 decoded = true;
                 return false;
             }, [] { return false; }, diagnostic);

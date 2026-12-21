@@ -79,6 +79,17 @@ The Radiotap integration interprets only channel frequency, dBm signal and the F
 - Provide a concise warning when a frame type is unsupported or metadata is unavailable.
 - Keep wireless-specific columns optional/configurable so Ethernet views remain readable.
 
+### Wireless data-to-analysis and reporting milestone
+
+**Status: Implemented offline — valid unprotected data frames with RFC 1042 LLC/SNAP IPv4/IPv6 enter the existing network and transport analysis. CLI JSON/CSV retain structured wireless fields; live routing is covered synthetically. Physical monitor-interface behavior remains unverified.**
+
+- Preserve explicit PCAP and Linux hardware namespaces and retain original captured bytes and metadata.
+- Decode SNAP IPv4/IPv6 only after validating the complete 802.11 data header and SNAP header. Protected and unknown/non-IP payloads remain wireless-only.
+- Reuse existing IP, TCP, UDP, DNS, HTTP and TLS analysis after the validated inner offset; do not add wireless-specific copies of those parsers.
+- Export wireless encapsulation, parser status, frame type/subtype, receiver/transmitter/BSSID, SSID bytes and available frequency/signal as structured CLI fields.
+- Verify raw LinkType 105 PCAP reading through AnalysisEngine, malformed payload retention, wireless DNS analysis, live syscall-double metadata ingestion and Ethernet regressions.
+- Keep FCS interpretation for raw LinkType 105, broader management/control coverage, decryption, MAC/BSSID/SSID filters, wireless statistics and hardware validation as separate work.
+
 ## Phase 3 — Product hardening
 
 **Status: Planned.**

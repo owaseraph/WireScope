@@ -676,6 +676,48 @@ void test_raw_80211_and_wireless_parse_failures() {
     assert(truncated_fcs_result.wire_length > truncated_fcs_result.captured_length);
 }
 
+void test_wireless_snap_network_decapsulation_rules() {
+    const auto make_data = [](bool protected_frame, std::uint8_t oui_last,
+                              std::uint16_t snap_type) {
+        Bytes frame{static_cast<std::uint8_t>(protected_frame ? 0x48U : 0x08U),
+                    static_cast<std::uint8_t>(protected_frame ? 0x40U : 0U), 0U, 0U};
+        frame.insert(frame.end(), 20U, 0U);
+        frame.insert(frame.end(), {0xaaU, 0xaaU, 0x03U, 0U, 0U, oui_last,
+                                   static_cast<std::uint8_t>(snap_type >> 8U),
+                                   static_cast<std::uint8_t>(snap_type)});
+        frame.insert(frame.end(), {0x45U, 0U, 0U, 20U, 0U, 1U, 0x40U, 0U,
+                                   64U, 17U, 0U, 0U, 192U, 0U, 2U, 1U,
+                                   192U, 0U, 2U, 2U});
+        return frame;
+    };
+
+    const auto clear_ipv4 = make_data(false, 0U, 0x0800U);
+    const auto decoded = wirescope::decode_packet(
+        wirescope::pcap_link_type(105U), clear_ipv4, clear_ipv4.size());
+    assert(decoded.wireless && decoded.wireless->network_payload_offset == 32U);
+    assert(decoded.ipv4 && decoded.ipv4->source_address == "192.0.2.1");
+
+    const auto protected_ipv4 = make_data(true, 0U, 0x0800U);
+    const auto protected_decoded = wirescope::decode_packet(
+        wirescope::pcap_link_type(105U), protected_ipv4, protected_ipv4.size());
+    assert(protected_decoded.wireless && protected_decoded.wireless->ieee80211->protected_frame);
+    assert(!protected_decoded.wireless->network_payload_offset);
+    assert(!protected_decoded.ipv4 && !protected_decoded.ipv6);
+
+    const auto non_rfc1042 = make_data(false, 0xf8U, 0x0800U);
+    const auto unknown_oui = wirescope::decode_packet(
+        wirescope::pcap_link_type(105U), non_rfc1042, non_rfc1042.size());
+    assert(unknown_oui.wireless && !unknown_oui.wireless->network_payload_offset);
+    assert(!unknown_oui.ipv4 && !unknown_oui.ipv6);
+
+    Bytes radiotap{0U, 0U, 8U, 0U, 0U, 0U, 0U, 0U};
+    radiotap.insert(radiotap.end(), clear_ipv4.begin(), clear_ipv4.end());
+    const auto radiotap_decoded = wirescope::decode_packet(
+        wirescope::pcap_link_type(127U), radiotap, radiotap.size());
+    assert(radiotap_decoded.wireless->network_payload_offset == 40U);
+    assert(radiotap_decoded.ipv4 && radiotap_decoded.ipv4->source_address == "192.0.2.1");
+}
+
 } // namespace
 
 int main() {
@@ -719,6 +761,7 @@ int main() {
     // Explicit offline wireless link-type routing.
     test_wireless_link_type_routing_and_radiotap_metadata();
     test_raw_80211_and_wireless_parse_failures();
+    test_wireless_snap_network_decapsulation_rules();
 
     std::cout << "All decoder tests passed.\n";
 }

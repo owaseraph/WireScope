@@ -174,7 +174,7 @@ The UI must handle these states explicitly:
 
 **Partially implemented.** Offline classic PCAP LinkTypes 105 and 127 route through the shared raw 802.11 and Radiotap-aware decoders. AF_PACKET packets reporting Linux hardware types 801 or 803 use the same shared route. Packet details show supported frame type/subtype, address roles, SSID, channel frequency and signal strength. Physical monitor-interface capture has not been verified, and wireless statistics remain planned.
 
-The remaining sequence is to verify the existing route on an already configured monitor interface, expand supported Radiotap metadata and add wireless statistics. Live-capture startup diagnostics are shared with Ethernet capture and do not change interface configuration. Existing Ethernet and wireless decoders remain separate. Synthetic parser and PCAP tests require no radio hardware or privileges.
+Valid unprotected wireless data frames with RFC 1042 LLC/SNAP IPv4 or IPv6 payloads continue into the existing network, transport and application analysis. Protected or unrecognized payloads remain wireless-only. The remaining sequence is to verify the existing route on an already configured monitor interface, expand supported Radiotap metadata and add wireless statistics. Live-capture startup diagnostics are shared with Ethernet capture and do not change interface configuration. Synthetic parser and PCAP tests require no radio hardware or privileges.
 
 ```text
 Choose an existing monitor-mode interface
