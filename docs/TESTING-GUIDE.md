@@ -38,7 +38,7 @@ Qt is optional. If `qt6-base` is installed, CMake should configure `wirescope-gu
 
 ## 3. Current automated test targets
 
-CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux. When Qt 6 Widgets is available, it also registers offscreen `statistics_widget_tests` and `packet_table_model_tests` targets (twelve tests on Linux with Qt):
+CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux. When Qt 6 Widgets is available, it also registers offscreen `statistics_widget_tests` and `packet_table_model_tests` targets (twelve test executables on Linux with Qt):
 
 | Test | Responsibility |
 |---|---|
@@ -51,7 +51,7 @@ CMake registers nine portable CTest executables and adds `live_capture_tests` on
 | `pcap_io_tests` | Classic PCAP link-type preservation |
 | `radiotap_tests` | Radiotap version, present bitmaps, field alignment, bounds and unsupported layouts |
 | `ieee80211_tests` | IEEE 802.11 frame classification, header bounds, address roles, SSID elements, selected management fixed fields and malformed inputs |
-| `live_capture_tests` | AF_PACKET metadata, structured permission/interface/socket diagnostics, Linux wireless hardware routing, truncation, stop/error handling and cleanup using syscall doubles |
+| `live_capture_tests` | AF_PACKET metadata/bind target, structured diagnostics, wireless hardware routing, truncation, final `PACKET_STATISTICS` availability/counts, stop/error handling and cleanup using syscall doubles |
 | `statistics_widget_tests` | Offscreen Statistics widget empty state, wireless BSSID display cap, evidence table, SSID byte rendering and missing metadata |
 | `packet_table_model_tests` | Bounded capture handoff overflow/FIFO/backpressure accounting, offline worker delivery/closure, batched model insertion, stable packet IDs and oldest-row removal |
 
@@ -135,9 +135,9 @@ With Qt 6 Widgets installed and `wirescope-gui` built:
 - [ ] Start and stop live capture on a permitted Linux interface; verify the window remains responsive.
 - [ ] Close the window during or immediately after capture; verify the worker stops safely.
 - [ ] Confirm packet rows remain bounded during a long capture, selection clears if its packet is evicted, and lifetime counters remain larger than retained-row count.
-- [ ] Verify application-queue drops are reported separately from history eviction; kernel-level packet loss is not measured here.
+- [ ] Verify application-queue drops, analyzed packets, history eviction and final AF_PACKET socket drops are separate. Socket stats are a final per-socket snapshot, not NIC/driver/interface loss.
 
-Live capture permission checks must be performed by the developer. Do not add automatic privilege escalation to the test suite.
+Live capture permission checks must be performed by the developer. Do not add automatic privilege escalation to the test suite. `live_capture_tests` uses syscall wrappers and never opens a packet socket; it is not real-kernel or hardware validation.
 
 Current implementation note: capture reads run in a worker thread; packet ingestion, decoding, and analysis remain on the GUI thread but use a bounded handoff and batches of at most 256. The live-capture checklist is still needed for interactive responsiveness and does not imply that all packet processing is off-thread.
 
@@ -161,11 +161,27 @@ ctest --test-dir build-debug -R 'analysis_engine_tests|tcp_tests|packet_table_mo
 
 For an operational CLI history-bound check, use `--history-packets N`; JSON `capture_summary` reports analyzed totals, retained/evicted summaries and `packet_history_complete`. CLI DNS history is capped at 10,000 observations / 16 MiB estimated message data and reports `dns_history_complete` and retained estimated bytes. CSV exports only retained packet summaries, and the CLI prints the retained/evicted summary to standard output.
 
-On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks successful initialization, `EACCES` and `EPERM` socket creation, `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`ESOCKTNOSUPPORT` unsupported AF_PACKET results, invalid and down interfaces, bind/configuration/receive failures, unexpected socket termination, unsupported hardware diagnostics, link metadata, distinct captured/wire lengths, stop behavior and descriptor cleanup. It also checks the shared CLI/GUI diagnostic formatter includes the executable-specific `setcap` command and returns a nonzero failure status. Frontend event wiring and CLI `/proc/self/exe` resolution remain covered by the build and manual checks rather than a dedicated GUI/CLI test target.
+On Linux, `live_capture_tests` calls the actual `capture_live` implementation while wrapping socket syscalls; it does not open a real packet socket and needs no root or network interface. It checks successful initialization, exact bind interface/protocol, permission and unsupported-AF_PACKET results, invalid/down/overlong interfaces, bind/configuration/receive failures, unexpected termination, unsupported hardware diagnostics, link metadata, captured/wire lengths, session-end `PACKET_STATISTICS` counts/unavailability, stop behavior and descriptor cleanup. The statistics wrapper validates retrieval behavior; it does not validate a real kernel counter or induce a real drop. Frontend event wiring and CLI `/proc/self/exe` resolution remain covered by build and manual checks rather than a dedicated GUI/CLI target.
+
+## 7. Real-kernel live capture validation (opt-in/manual)
+
+The deterministic syscall tests above are the required boundary layer. A real AF_PACKET integration test is environment-dependent and must be reported separately; it must never silently substitute synthetic packets for successful physical capture. If an isolated namespace/veth setup is already available, validate there without changing host interfaces. Otherwise, use the manual interface checklist below and report permission/environment skips precisely.
+
+For real capture, record interface and observed Linux hardware type, packet count, timestamps, captured/wire lengths, socket packet/drop snapshot, application queue drops, analyzed count and retained-history evictions as separate fields. Test normal stop and restart; do not infer kernel loss by comparing generated traffic to captured traffic. Kernel socket counters do not include losses before packets reach that socket.
+
+Suggested manual procedure (only use an already configured, permitted interface):
+
+1. Inspect state read-only with `ip -details link show` and, when installed, `iw dev`; do not change mode, channel, capabilities or network configuration.
+2. Start `./build-debug/wirescope --interface <existing-interface> --quiet`; verify live start and wait for naturally occurring traffic.
+3. Stop with Ctrl+C. Confirm AF_PACKET session packet/drop values or explicit “statistics unavailable,” distinct from analyzed/retained and application queue values.
+4. Repeat start/stop and confirm the next session uses a new socket snapshot; verify diagnostics on an unavailable interface and permission denial.
+5. For wireless, only use a preconfigured monitor interface and confirm actual hardware type 803 (Radiotap) or 801 (raw 802.11), parsed frame data and available metadata. An idle interface is inconclusive.
+
+Offscreen widget tests and a process that merely stays open do not prove table interaction, responsiveness, capture start/stop or error presentation; interactive GUI checks remain separate.
 
 Live-capture startup diagnostics are driven by actual kernel operation results. There is no UID/root heuristic and no extra raw-socket probe. Manual checks should confirm that offline PCAP open remains available when live capture is denied, and that WireScope only displays capability guidance without invoking `sudo` or modifying executable capabilities.
 
-## 7. Implemented wireless parser tests
+## 8. Implemented wireless parser tests
 
 `radiotap_tests` uses handcrafted bytes and verifies the bounded version 0 header parser, extended present bitmaps, known field layouts including TLV, alignment, truncation and explicit unsupported-field results. The parser does not decode IEEE 802.11 frames or interpret all Radiotap metadata.
 
@@ -175,7 +191,7 @@ Linux wireless route tests use syscall wrappers and do not require changing inte
 
 Monitor-mode capture uses an already configured monitor interface. Tests and application workflows must not automatically change interface mode or channel. Synthetic AF_PACKET tests prove metadata routing, but cannot verify driver behavior. For physical validation, first inspect an already configured interface with `ip -details link show dev <iface>` and `iw dev <iface> info`; confirm it is up, already in monitor mode and on the intended channel. Capture existing traffic without changing configuration, then confirm packet count, reported hardware framing, visible Radiotap fields and 802.11 details against an independent decoder if available. Record interface, kernel/driver and observed framing. Do not treat an idle/no-packet capture as proof of a decoder failure.
 
-## 8. Completion criteria
+## 9. Completion criteria
 
 A feature is not complete until:
 

@@ -410,6 +410,7 @@ void MainWindow::openCapture() {
     capture_completion_received_ = false;
     capture_completion_fatal_ = false;
     capture_completion_message_.clear();
+    capture_statistics_ = wirescope::CaptureStatistics{};
     engine_.clear();
     live_capture_session_ = false;
     packet_model_->resetModel();
@@ -442,6 +443,7 @@ void MainWindow::startLiveCapture() {
     capture_completion_received_ = false;
     capture_completion_fatal_ = false;
     capture_completion_message_.clear();
+    capture_statistics_ = wirescope::CaptureStatistics{};
     engine_.clear();
     live_capture_session_ = true;
     packet_model_->resetModel();
@@ -498,14 +500,14 @@ void MainWindow::applyDisplayFilter() {
 
 void MainWindow::drainCaptureQueue() {
     if (!capture_queue_) return;
-    const auto batch = capture_queue_->take(256U);
+    auto batch = capture_queue_->take(256U);
     if (!batch.empty()) {
         const auto* selected = packet_model_->packetAt(packet_table_->currentIndex().row());
         const std::uint64_t selected_number = selected == nullptr ? 0U : selected->number;
         const std::uint64_t first_number = engine_.next_packet_number();
         std::uint64_t last_number = first_number;
-        for (const auto& packet : batch) {
-            handlePacket(packet);
+        for (auto& packet : batch) {
+            handlePacket(std::move(packet));
             last_number = engine_.next_packet_number() - 1U;
         }
         packet_model_->evictBefore(engine_.packets().empty()
@@ -529,24 +531,32 @@ void MainWindow::drainCaptureQueue() {
     }
     if (capture_queue_->closed() && capture_queue_->size() == 0U) {
         drain_timer_->stop();
+        const QString kernel_status = live_capture_session_
+            ? (capture_statistics_.kernel_socket_statistics_available
+                ? tr("AF_PACKET socket: %1 packets, %2 socket drops")
+                    .arg(static_cast<qulonglong>(capture_statistics_.kernel_socket_packets))
+                    .arg(static_cast<qulonglong>(capture_statistics_.kernel_socket_drops))
+                : tr("AF_PACKET socket statistics unavailable"))
+            : tr("offline capture");
         if (capture_queue_->dropped_packets() != 0U) {
-            statusBar()->showMessage(tr("Capture queue: %1 packets dropped before analysis (live overflow or packet larger than the queue byte budget); kernel drops are not measured here.")
+            statusBar()->showMessage(tr("Capture queue: %1 packets dropped before analysis (live overflow or packet larger than the queue byte budget).")
                 .arg(static_cast<qulonglong>(capture_queue_->dropped_packets())));
         }
         if (analysis_views_dirty_) refreshAnalysisViews();
         if (capture_worker_finished_ && capture_completion_received_) {
             if (!capture_completion_message_.isEmpty()) {
-                statusBar()->showMessage(tr("Capture %1: %2")
+                statusBar()->showMessage(tr("Capture %1: %2; %3")
                     .arg(capture_completion_fatal_ ? tr("error") : tr("warning"),
-                         capture_completion_message_));
+                         capture_completion_message_, kernel_status));
                 if (capture_completion_fatal_)
                     QMessageBox::critical(this, tr("Capture could not be completed"),
                                           capture_completion_message_);
             } else {
-                statusBar()->showMessage(tr("Capture complete — %1 packets analyzed; %2 retained; %3 dropped before analysis.")
+                statusBar()->showMessage(tr("Capture complete — %1 packets analyzed; %2 retained; %3 app-queue drops; %4.")
                     .arg(static_cast<qulonglong>(engine_.counters().packets_analyzed))
                     .arg(static_cast<qulonglong>(engine_.packets().size()))
-                    .arg(static_cast<qulonglong>(capture_queue_->dropped_packets())));
+                    .arg(static_cast<qulonglong>(capture_queue_->dropped_packets()))
+                    .arg(kernel_status));
             }
             setCaptureRunning(false);
         }
@@ -570,6 +580,7 @@ void MainWindow::handleCaptureFinished(const QString& errorMessage, bool fatal) 
 void MainWindow::handleWorkerStopped() {
     capture_worker_finished_ = true;
     if (worker_ != nullptr) {
+        capture_statistics_ = worker_->statistics();
         worker_->deleteLater();
         worker_ = nullptr;
     }

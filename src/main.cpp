@@ -110,7 +110,7 @@ bool parse_args(int argc,char**argv,Options&o,std::string&err){for(int i=1;i<arg
 struct PacketRow {std::uint64_t number{},timestamp{};std::size_t caplen{};std::uint32_t wirelen{};std::string src,dst,network_source,network_destination,protocol,error,info;std::uint16_t sport{},dport{},ether_type{};std::optional<std::uint8_t> network_version;wirescope::LinkType link_type;std::optional<wirescope::WirelessPacketInfo> wireless;};
 struct DnsRow {wirescope::Endpoint src,dst;wirescope::DnsMessage message;};
 struct StreamAnalysis {std::size_t index{};wirescope::Endpoint src,dst;std::vector<wirescope::HttpMessage> http;std::optional<wirescope::TlsClientHello> tls;};
- struct Context {wirescope::TcpConnectionTracker tracker;wirescope::TcpStreamReassembler reassembler;std::deque<PacketRow> packets;std::deque<DnsRow> dns;std::deque<std::size_t> dns_estimated_bytes;std::uint64_t count{},wire_bytes{},packet_history_evicted{},packet_history_omitted{},dns_evicted{},latest_timestamp{},timeout_us{300000000};std::size_t dns_retained_bytes{};bool has_timestamp{};std::size_t max_history_packets{100'000U};PacketFilter filter;bool quiet{};};
+ struct Context {wirescope::TcpConnectionTracker tracker;wirescope::TcpStreamReassembler reassembler;wirescope::CaptureStatistics capture_statistics;std::deque<PacketRow> packets;std::deque<DnsRow> dns;std::deque<std::size_t> dns_estimated_bytes;std::uint64_t count{},wire_bytes{},packet_history_evicted{},packet_history_omitted{},dns_evicted{},latest_timestamp{},timeout_us{300000000};std::size_t dns_retained_bytes{};bool has_timestamp{},live_capture{};std::size_t max_history_packets{100'000U};PacketFilter filter;bool quiet{};};
  constexpr std::size_t max_cli_dns_observations=10'000U;
  constexpr std::size_t max_cli_dns_bytes=16U*1024U*1024U;
  std::size_t estimate_dns_bytes(const wirescope::DnsMessage& message) {
@@ -211,6 +211,11 @@ void export_json(const std::string& path, const Context& c,
       << ",\"tcp_connection_history_evicted\":" << c.tracker.history_evicted_count()
       << ",\"tcp_stream_history_evicted\":" << c.reassembler.history_evicted_count()
       << ",\"tcp_active_flows_not_tracked\":" << c.tracker.active_limit_rejected_count()
+      << ",\"live_capture\":" << (c.live_capture ? "true" : "false")
+      << ",\"kernel_socket_statistics_available\":"
+      << (c.capture_statistics.kernel_socket_statistics_available ? "true" : "false")
+      << ",\"kernel_socket_packets\":" << c.capture_statistics.kernel_socket_packets
+      << ",\"kernel_socket_drops\":" << c.capture_statistics.kernel_socket_drops
       << "},\n  \"packets\": [\n";
     for (std::size_t i = 0; i < c.packets.size(); ++i) {
         const auto& p = c.packets[i];
@@ -444,7 +449,8 @@ int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv
  std::cout<<"Filter: "<<o.filter<<"\n";
 }
   bool ok = false;
-  bool live_mode = o.input.empty();
+   bool live_mode = o.input.empty();
+   c.live_capture = live_mode;
   wirescope::CaptureDiagnostic live_diagnostic;
   if (!live_mode) {
    std::cout << "Offline capture: " << o.input << '\n';
@@ -454,14 +460,20 @@ int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv
              << " promiscuous=" << (o.promiscuous ? "yes" : "no")
              << "\nPress Ctrl+C to stop.\n";
    auto previous = std::signal(SIGINT, on_signal);
-   ok = wirescope::capture_live(o.interface_name, o.promiscuous,
-       [&](const auto& packet) { return process(c, packet); },
-       [] { return stop_requested != 0; }, live_diagnostic);
+    ok = wirescope::capture_live(o.interface_name, o.promiscuous,
+        [&](const auto& packet) { return process(c, packet); },
+        [] { return stop_requested != 0; }, live_diagnostic, &c.capture_statistics);
    std::signal(SIGINT, previous);
   }
   if (!ok) {
-   if (live_mode) {
-    std::cerr << "Capture error: "
+    if (live_mode) {
+     if (c.capture_statistics.kernel_socket_statistics_available)
+      std::cerr << "AF_PACKET socket session: " << c.capture_statistics.kernel_socket_packets
+                << " packets; " << c.capture_statistics.kernel_socket_drops
+                << " socket drops.\n";
+     else
+      std::cerr << "AF_PACKET socket session: kernel socket statistics unavailable.\n";
+     std::cerr << "Capture error: "
               << wirescope::format_capture_diagnostic(
                      live_diagnostic, running_executable_path(argv[0])) << '\n';
     return wirescope::capture_diagnostic_exit_code(live_diagnostic);
@@ -476,8 +488,16 @@ int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv
             << c.tracker.size() << " retained connections; "
             << c.tracker.history_evicted_count() << " connection summaries evicted, "
             << c.tracker.active_limit_rejected_count() << " flows not tracked at active cap; "
-            << c.dns.size() << " DNS observations retained, " << c.dns_evicted
-            << " evicted (estimated " << c.dns_retained_bytes << " bytes).\n";
+             << c.dns.size() << " DNS observations retained, " << c.dns_evicted
+             << " evicted (estimated " << c.dns_retained_bytes << " bytes).\n";
+   if (live_mode) {
+    if (c.capture_statistics.kernel_socket_statistics_available)
+     std::cout << "AF_PACKET socket session: " << c.capture_statistics.kernel_socket_packets
+               << " packets; " << c.capture_statistics.kernel_socket_drops
+               << " socket drops (separate from application queue drops and history evictions).\n";
+    else
+     std::cout << "AF_PACKET socket session: kernel socket statistics unavailable.\n";
+   }
   if (live_mode && live_diagnostic.category != wirescope::CaptureErrorCategory::None) {
    std::cerr << "Capture warning: " << wirescope::format_capture_diagnostic(live_diagnostic) << '\n';
   }

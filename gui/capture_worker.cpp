@@ -34,7 +34,7 @@ void CaptureWorker::run() {
         success = wirescope::capture_live(
             source_, promiscuous_, handler,
             [this] { return stop_requested_.load(std::memory_order_relaxed); },
-            diagnostic
+            diagnostic, &statistics_
         );
     }
     queue_->close();

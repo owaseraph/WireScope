@@ -36,11 +36,22 @@ struct CaptureDiagnostic {
     bool fatal{};
 };
 
+// Final per-socket AF_PACKET counters. The kernel snapshot describes packets
+// observed by this socket and socket-level drops; it is not interface-wide loss.
+struct CaptureStatistics {
+    bool kernel_socket_statistics_available{};
+    std::uint64_t kernel_socket_packets{};
+    std::uint64_t kernel_socket_drops{};
+};
+
 [[nodiscard]] std::string format_capture_diagnostic(
     const CaptureDiagnostic& diagnostic, const std::string& executable_path = {});
 [[nodiscard]] int capture_diagnostic_exit_code(const CaptureDiagnostic& diagnostic) noexcept;
 
 [[nodiscard]] bool read_pcap_file(const std::string&,const PacketHandler&,std::string& error);
-[[nodiscard]] bool capture_live(const std::string& interface_name,bool promiscuous,const PacketHandler&,const StopPredicate& should_stop,CaptureDiagnostic& diagnostic);
+[[nodiscard]] bool capture_live(const std::string& interface_name,bool promiscuous,
+                                const PacketHandler&,const StopPredicate& should_stop,
+                                CaptureDiagnostic& diagnostic,
+                                CaptureStatistics* statistics = nullptr);
 [[nodiscard]] std::vector<std::string> list_interfaces();
 }

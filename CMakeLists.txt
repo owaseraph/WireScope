@@ -151,6 +151,7 @@ if(WIRESCOPE_BUILD_TESTS)
       -Wl,--wrap=socket
       -Wl,--wrap=bind
       -Wl,--wrap=setsockopt
+      -Wl,--wrap=getsockopt
       -Wl,--wrap=recvfrom
       -Wl,--wrap=close
       -Wl,--wrap=if_nametoindex
