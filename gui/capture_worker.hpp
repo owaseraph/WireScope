@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <memory>
-#include "wirescope/pcap_io.hpp"
+#include "capture_service.hpp"
 
 class BoundedCaptureQueue;
 
@@ -20,6 +20,9 @@ public:
     CaptureWorker(Mode mode, std::string source, bool promiscuous,
                   std::shared_ptr<BoundedCaptureQueue> queue,
                   QObject* parent = nullptr);
+    CaptureWorker(Mode mode, std::string source, bool promiscuous,
+                  std::shared_ptr<BoundedCaptureQueue> queue,
+                  std::shared_ptr<CaptureService> service, QObject* parent = nullptr);
     void requestStop() noexcept;
     [[nodiscard]] const wirescope::CaptureStatistics& statistics() const noexcept {
         return statistics_;
@@ -36,6 +39,7 @@ private:
     std::string source_;
     bool promiscuous_{};
     std::shared_ptr<BoundedCaptureQueue> queue_;
+    std::shared_ptr<CaptureService> service_;
     std::atomic_bool stop_requested_{false};
     wirescope::CaptureStatistics statistics_;
 };

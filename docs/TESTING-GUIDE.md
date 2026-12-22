@@ -38,7 +38,7 @@ Qt is optional. If `qt6-base` is installed, CMake should configure `wirescope-gu
 
 ## 3. Current automated test targets
 
-CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux. When Qt 6 Widgets is available, it also registers offscreen `statistics_widget_tests` and `packet_table_model_tests` targets (twelve test executables on Linux with Qt):
+CMake registers nine portable CTest executables and adds `live_capture_tests` on Linux. When Qt 6 Widgets is available, it also registers offscreen `statistics_widget_tests` and `packet_table_model_tests` targets. If the optional Qt 6 Test component is also available, it registers `gui_capture_lifecycle_tests` (thirteen test executables on Linux with Qt Test):
 
 | Test | Responsibility |
 |---|---|
@@ -54,8 +54,9 @@ CMake registers nine portable CTest executables and adds `live_capture_tests` on
 | `live_capture_tests` | AF_PACKET metadata/bind target, structured diagnostics, wireless hardware routing, truncation, final `PACKET_STATISTICS` availability/counts, stop/error handling and cleanup using syscall doubles |
 | `statistics_widget_tests` | Offscreen Statistics widget empty state, wireless BSSID display cap, evidence table, SSID byte rendering and missing metadata |
 | `packet_table_model_tests` | Bounded capture handoff overflow/FIFO/backpressure accounting, offline worker delivery/closure, batched model insertion, stable packet IDs and oldest-row removal |
+| `gui_capture_lifecycle_tests` | Offscreen `MainWindow` and real `CaptureWorker` integration with an injected capture service: mixed offline fixture ingestion, ordering, lazy DNS/HTTP/TLS tab population, restart, startup diagnostics, stop, shutdown deferral and event-loop progress without opening packet sockets |
 
-Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. There is no automated full GUI workflow target; the offscreen Statistics widget target covers its wireless table population. GUI interaction verification is covered by the manual checklist below.
+Other test source files may exist in `tests/`, but files not referenced by the CMake test setup are not built or run by the standard CTest commands above. The lifecycle target uses a deterministic injected backend and does not validate physical capture or replace the manual GUI checklist below.
 
 Run one focused test by name:
 
@@ -139,7 +140,7 @@ With Qt 6 Widgets installed and `wirescope-gui` built:
 
 Live capture permission checks must be performed by the developer. Do not add automatic privilege escalation to the test suite. `live_capture_tests` uses syscall wrappers and never opens a packet socket; it is not real-kernel or hardware validation.
 
-Current implementation note: capture reads run in a worker thread; packet ingestion, decoding, and analysis remain on the GUI thread but use a bounded handoff and batches of at most 256. The live-capture checklist is still needed for interactive responsiveness and does not imply that all packet processing is off-thread.
+Current implementation note: capture reads run in a worker thread; packet ingestion, decoding, and analysis remain on the GUI thread but use a bounded handoff and batches of at most 256. Secondary analysis tables are reconstructed only while their tab is selected. The offscreen lifecycle test checks event-loop service during a held synthetic capture, not throughput under physical sustained traffic. The live-capture checklist is still needed for interactive responsiveness and does not imply that all packet processing is off-thread.
 
 The analysis-engine tests also cover Ethernet routing, PCAP upper-bit metadata, Linux namespace collisions, separate captured/wire lengths and safe retention of unsupported link types. These checks are synthetic and require no capture privileges.
 
