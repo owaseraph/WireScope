@@ -67,6 +67,8 @@ Protocol tree   Hex/ASCII    Application metadata
 - For raw-socket permission denial, explain the `CAP_NET_RAW` requirement and show `sudo setcap cap_net_raw+ep` with the exact running executable path. Explain that rebuilding may remove the file capability and that container/security policy can still block capture. Never run the command or elevate the application automatically.
 - Keep offline PCAP opening available when live capture permission is unavailable.
 - Capture reads run in a worker thread and place packets in a bounded 1,024-packet / 16 MiB handoff. The GUI drains batches of at most 256 packets every 10 ms. Offline reads wait for queue room; live capture drops newest packets on queue overflow and reports those application drops separately. At live-session end, WireScope reports the AF_PACKET socket's `PACKET_STATISTICS` packet/drop snapshot when available; it is not interface-wide loss. Decoding and analysis still run on the GUI thread.
+- If the window is closed during active capture, it requests stop and defers destruction until the worker finishes; the GUI event loop remains available while shutdown completes.
+- Summary labels stay current while secondary TCP, DNS, HTTP/TLS and Statistics views are rebuilt only when their tab is selected, avoiding repeated hidden-table reconstruction during ingestion.
 
 ### Packet table
 

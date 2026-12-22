@@ -84,6 +84,7 @@ if(WIRESCOPE_BUILD_GUI)
       gui/main_window.hpp
       gui/capture_worker.cpp
       gui/capture_worker.hpp
+      gui/capture_service.hpp
       gui/bounded_capture_queue.hpp
       gui/packet_table_model.cpp
       gui/packet_table_model.hpp
@@ -163,6 +164,8 @@ if(WIRESCOPE_BUILD_TESTS)
   endif()
 
   if(TARGET wirescope-gui)
+    find_package(Qt6 6.2 COMPONENTS Test QUIET)
+
     add_executable(statistics_widget_tests
       tests/statistics_widget_tests.cpp
       gui/statistics_widget.cpp
@@ -196,5 +199,35 @@ if(WIRESCOPE_BUILD_TESTS)
     set_tests_properties(packet_table_model_tests PROPERTIES
       ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
     )
+
+    if(TARGET Qt6::Test)
+      add_executable(gui_capture_lifecycle_tests
+        tests/gui_capture_lifecycle_tests.cpp
+        gui/main_window.cpp
+        gui/main_window.hpp
+        gui/capture_worker.cpp
+        gui/capture_worker.hpp
+        gui/capture_service.hpp
+        gui/bounded_capture_queue.hpp
+        gui/packet_table_model.cpp
+        gui/packet_table_model.hpp
+        gui/tcp_stream_dialog.cpp
+        gui/tcp_stream_dialog.hpp
+        gui/statistics_widget.cpp
+        gui/statistics_widget.hpp
+      )
+      target_include_directories(gui_capture_lifecycle_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/gui)
+      target_link_libraries(gui_capture_lifecycle_tests PRIVATE WireScope::Analysis Qt6::Widgets Qt6::Test)
+      target_compile_definitions(gui_capture_lifecycle_tests PRIVATE
+        WIRESCOPE_GUI_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+      set_target_properties(gui_capture_lifecycle_tests PROPERTIES AUTOMOC ON)
+      wirescope_target(gui_capture_lifecycle_tests)
+      target_compile_options(gui_capture_lifecycle_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+      add_test(NAME gui_capture_lifecycle_tests COMMAND gui_capture_lifecycle_tests)
+      set_tests_properties(gui_capture_lifecycle_tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        TIMEOUT 30
+      )
+    endif()
   endif()
 endif()

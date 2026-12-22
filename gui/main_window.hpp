@@ -1,6 +1,7 @@
 #pragma once
 
 #include "capture_worker.hpp"
+#include "capture_service.hpp"
 #include "bounded_capture_queue.hpp"
 #include "packet_table_model.hpp"
 #include "wirescope/analysis_engine.hpp"
@@ -9,6 +10,8 @@
 
 #include <string>
 #include <memory>
+#include <functional>
+#include <vector>
 #include <QString>
 
 class QCheckBox;
@@ -27,8 +30,19 @@ class StatisticsWidget;
 
 class MainWindow final : public QMainWindow {
 public:
-    explicit MainWindow(QWidget* parent = nullptr);
+    using InterfaceProvider = std::function<std::vector<std::string>()>;
+    explicit MainWindow(QWidget* parent = nullptr,
+                        std::shared_ptr<CaptureService> capture_service =
+                            std::make_shared<SystemCaptureService>(),
+                        InterfaceProvider interface_provider = wirescope::list_interfaces);
     ~MainWindow() override;
+
+    void startCapture(CaptureWorker::Mode mode, const std::string& source,
+                      bool promiscuous = false);
+    void stopCapture();
+    [[nodiscard]] bool captureRunning() const noexcept { return capture_running_; }
+    [[nodiscard]] const wirescope::AnalysisEngine& analysisEngine() const noexcept { return engine_; }
+    [[nodiscard]] PacketTableModel* packetModel() const noexcept { return packet_model_; }
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -36,7 +50,6 @@ protected:
 private:
     void openCapture();
     void startLiveCapture();
-    void stopCapture();
     void refreshInterfaces();
     void applyDisplayFilter();
     void drainCaptureQueue();
@@ -88,4 +101,7 @@ private:
     bool capture_completion_fatal_{};
     QString capture_completion_message_;
     wirescope::CaptureStatistics capture_statistics_;
+    std::shared_ptr<CaptureService> capture_service_;
+    InterfaceProvider interface_provider_;
+    bool close_when_worker_stops_{};
 };

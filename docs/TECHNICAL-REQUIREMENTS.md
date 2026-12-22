@@ -104,6 +104,7 @@ CLI frontend (src/main.cpp)       Qt GUI frontend (gui/)
 - Inspect DNS observations and HTTP/TLS application-stream metadata.
 - Show packet/byte totals, capture duration, average rates, protocol distribution, top TCP conversations and traffic timeline.
 - Run capture reads in a worker thread. Packets pass through the bounded handoff and are ingested in batches on the GUI thread; retained packet rows are bounded by the shared engine policy and batch updates preserve packet IDs. Ingestion/decoding remain on the GUI thread and can still be a throughput limit.
+- Defer window destruction until an active capture worker has finished; stopping/joining the worker must not destroy it while running.
 
 ### Reporting
 

@@ -43,6 +43,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QSplitter>
+#include <utility>
 #include <QWidget>
 
 #include <algorithm>
@@ -183,8 +184,13 @@ void configure_table(QTableWidget* table, const QStringList& headers) {
 
 } // namespace
 
-MainWindow::MainWindow(QWidget* parent)
-    : QMainWindow(parent), engine_(), packet_model_(new PacketTableModel(engine_, this)) {
+MainWindow::MainWindow(QWidget* parent, std::shared_ptr<CaptureService> capture_service,
+                       InterfaceProvider interface_provider)
+    : QMainWindow(parent), engine_(), packet_model_(new PacketTableModel(engine_, this)),
+      capture_service_(capture_service ? std::move(capture_service)
+                                       : std::make_shared<SystemCaptureService>()),
+      interface_provider_(interface_provider ? std::move(interface_provider)
+                                             : InterfaceProvider{wirescope::list_interfaces}) {
     setWindowTitle(QStringLiteral("WireScope — Network Analyzer"));
     resize(1440, 900);
     setMinimumSize(1050, 680);
@@ -214,9 +220,11 @@ MainWindow::MainWindow(QWidget* parent)
     connect(refresh_action, &QAction::triggered, this, [this] { refreshInterfaces(); });
 
     start_action_ = new QAction(style()->standardIcon(QStyle::SP_MediaPlay), tr("Start live"), this);
+    start_action_->setObjectName(QStringLiteral("startCaptureAction"));
     connect(start_action_, &QAction::triggered, this, [this] { startLiveCapture(); });
 
     stop_action_ = new QAction(style()->standardIcon(QStyle::SP_MediaStop), tr("Stop"), this);
+    stop_action_->setObjectName(QStringLiteral("stopCaptureAction"));
     connect(stop_action_, &QAction::triggered, this, [this] { stopCapture(); });
 
     auto* file_menu = menuBar()->addMenu(tr("&File"));
@@ -250,6 +258,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(filter_edit_, &QLineEdit::returnPressed, this, [this] { applyDisplayFilter(); });
 
     tabs_ = new QTabWidget(this);
+    tabs_->setObjectName(QStringLiteral("captureTabs"));
     setCentralWidget(tabs_);
 
     auto* packet_page = new QWidget(tabs_);
@@ -258,6 +267,7 @@ MainWindow::MainWindow(QWidget* parent)
 
     auto* summary_row = new QHBoxLayout();
     packet_count_label_ = new QLabel(tr("0 packets"), packet_page);
+    packet_count_label_->setObjectName(QStringLiteral("packetCountLabel"));
     byte_count_label_ = new QLabel(tr("0 bytes"), packet_page);
     connection_count_label_ = new QLabel(tr("0 TCP connections"), packet_page);
     dns_count_label_ = new QLabel(tr("0 DNS messages"), packet_page);
@@ -269,6 +279,7 @@ MainWindow::MainWindow(QWidget* parent)
     packet_layout->addLayout(summary_row);
 
     packet_table_ = new QTableView(packet_page);
+    packet_table_->setObjectName(QStringLiteral("packetTable"));
     packet_table_->setModel(packet_model_);
     packet_table_->setAlternatingRowColors(true);
     packet_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -310,16 +321,19 @@ MainWindow::MainWindow(QWidget* parent)
     tabs_->addTab(packet_page, tr("Packets"));
 
     connections_table_ = new QTableWidget(tabs_);
+    connections_table_->setObjectName(QStringLiteral("connectionsTable"));
     configure_table(connections_table_, {tr("ID"), tr("Endpoint A"), tr("Endpoint B"), tr("State A"), tr("State B"), tr("Packets"), tr("Bytes"), tr("Duration")});
     connections_table_->setToolTip(tr("Double-click a TCP connection to follow its reassembled streams in each direction."));
     tabs_->addTab(connections_table_, tr("TCP Connections"));
 
     dns_table_ = new QTableWidget(tabs_);
+    dns_table_->setObjectName(QStringLiteral("dnsTable"));
     configure_table(dns_table_, {tr("ID / Packet"), tr("Direction"), tr("Name"), tr("Type"), tr("Response"), tr("Answers")});
     dns_table_->setToolTip(tr("Double-click a DNS message to inspect its questions and all resource-record sections."));
     tabs_->addTab(dns_table_, tr("DNS"));
 
     application_table_ = new QTableWidget(tabs_);
+    application_table_->setObjectName(QStringLiteral("applicationTable"));
     configure_table(application_table_, {tr("Stream"), tr("Protocol"), tr("Direction"), tr("Summary"), tr("Metadata")});
     application_table_->setToolTip(tr("Double-click a row to inspect HTTP headers or TLS ClientHello details."));
     tabs_->addTab(application_table_, tr("HTTP / TLS"));
@@ -377,6 +391,9 @@ MainWindow::MainWindow(QWidget* parent)
 
     refreshInterfaces();
     setCaptureRunning(false);
+    connect(tabs_, &QTabWidget::currentChanged, this, [this] {
+        refreshAnalysisViews();
+    });
     statusBar()->showMessage(tr("Ready — open a PCAP file or start a live capture."));
 }
 
@@ -384,15 +401,17 @@ MainWindow::~MainWindow() {
     if (capture_queue_) capture_queue_->close();
     if (worker_ != nullptr && worker_->isRunning()) {
         worker_->requestStop();
-        worker_->wait(1500);
+        worker_->wait();
     }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (capture_queue_) capture_queue_->close();
     if (worker_ != nullptr && worker_->isRunning()) {
+        close_when_worker_stops_ = true;
         worker_->requestStop();
-        worker_->wait(1500);
+        if (capture_queue_) capture_queue_->close();
+        event->ignore();
+        return;
     }
     event->accept();
 }
@@ -405,29 +424,7 @@ void MainWindow::openCapture() {
     );
     if (path.isEmpty()) return;
 
-    capture_queue_ = std::make_shared<BoundedCaptureQueue>();
-    packet_ingest_failures_ = 0U;
-    capture_completion_received_ = false;
-    capture_completion_fatal_ = false;
-    capture_completion_message_.clear();
-    capture_statistics_ = wirescope::CaptureStatistics{};
-    engine_.clear();
-    live_capture_session_ = false;
-    packet_model_->resetModel();
-    packet_details_->clear();
-    hex_view_->clear();
-    refreshAnalysisViews();
-    capture_worker_finished_ = false;
-    worker_ = new CaptureWorker(CaptureWorker::Mode::OfflineFile, path.toStdString(), false,
-                                capture_queue_, this);
-    connect(worker_, &CaptureWorker::captureCompleted, this, [this](const QString& error, bool fatal) {
-        handleCaptureFinished(error, fatal);
-    });
-    connect(worker_, &QThread::finished, this, [this] { handleWorkerStopped(); });
-    setCaptureRunning(true);
-    drain_timer_->start();
-    statusBar()->showMessage(tr("Reading %1…").arg(path));
-    worker_->start();
+    startCapture(CaptureWorker::Mode::OfflineFile, path.toStdString());
 }
 
 void MainWindow::startLiveCapture() {
@@ -438,6 +435,13 @@ void MainWindow::startLiveCapture() {
         return;
     }
 
+    startCapture(CaptureWorker::Mode::LiveInterface, interface_name.toStdString(),
+                 promiscuous_check_->isChecked());
+}
+
+void MainWindow::startCapture(CaptureWorker::Mode mode, const std::string& source,
+                              bool promiscuous) {
+    if (capture_running_ || source.empty()) return;
     capture_queue_ = std::make_shared<BoundedCaptureQueue>();
     packet_ingest_failures_ = 0U;
     capture_completion_received_ = false;
@@ -445,22 +449,21 @@ void MainWindow::startLiveCapture() {
     capture_completion_message_.clear();
     capture_statistics_ = wirescope::CaptureStatistics{};
     engine_.clear();
-    live_capture_session_ = true;
+    live_capture_session_ = mode == CaptureWorker::Mode::LiveInterface;
     packet_model_->resetModel();
     packet_details_->clear();
     hex_view_->clear();
     refreshAnalysisViews();
     capture_worker_finished_ = false;
-    worker_ = new CaptureWorker(CaptureWorker::Mode::LiveInterface,
-                                interface_name.toStdString(), promiscuous_check_->isChecked(),
-                                capture_queue_, this);
+    worker_ = new CaptureWorker(mode, source, promiscuous, capture_queue_, capture_service_, this);
     connect(worker_, &CaptureWorker::captureCompleted, this, [this](const QString& error, bool fatal) {
         handleCaptureFinished(error, fatal);
     });
     connect(worker_, &QThread::finished, this, [this] { handleWorkerStopped(); });
     setCaptureRunning(true);
     drain_timer_->start();
-    statusBar()->showMessage(tr("Capturing on %1…").arg(interface_name));
+    statusBar()->showMessage(mode == CaptureWorker::Mode::LiveInterface
+        ? tr("Capturing on %1…").arg(qstr(source)) : tr("Reading %1…").arg(qstr(source)));
     worker_->start();
 }
 
@@ -473,7 +476,7 @@ void MainWindow::stopCapture() {
 void MainWindow::refreshInterfaces() {
     const QString previous = interface_combo_->currentText();
     interface_combo_->clear();
-    for (const auto& interface_name : wirescope::list_interfaces()) {
+    for (const auto& interface_name : interface_provider_()) {
         interface_combo_->addItem(qstr(interface_name));
     }
     const int previous_index = interface_combo_->findText(previous);
@@ -585,6 +588,10 @@ void MainWindow::handleWorkerStopped() {
         worker_ = nullptr;
     }
     drainCaptureQueue();
+    if (close_when_worker_stops_) {
+        close_when_worker_stops_ = false;
+        close();
+    }
 }
 
 void MainWindow::showPacket(int row) {
@@ -960,83 +967,90 @@ void MainWindow::refreshAnalysisViews() {
         .arg(static_cast<qulonglong>(engine_.dns_messages().size()))
         .arg(static_cast<qulonglong>(engine_.counters().dns_observations_evicted)));
 
-    const auto& connections = engine_.tcp_connections().connections();
-    connections_table_->setRowCount(static_cast<int>(connections.size()));
-    for (std::size_t index = 0U; index < connections.size(); ++index) {
-        const auto& connection = connections[index];
-        const auto duration = connection.last_seen_us >= connection.first_seen_us
-            ? connection.last_seen_us - connection.first_seen_us : 0U;
-        const std::array<QString, 8> values{
-            QString::number(static_cast<qulonglong>(connection.id)), qstr(wirescope::endpoint_string(connection.a)),
-            qstr(wirescope::endpoint_string(connection.b)), qstr(wirescope::tcp_state_name(connection.state_a)),
-            qstr(wirescope::tcp_state_name(connection.state_b)), QString::number(static_cast<qulonglong>(connection.packets)),
-            QString::number(static_cast<qulonglong>(connection.bytes)), tr("%1 ms").arg(static_cast<double>(duration) / 1000.0, 0, 'f', 3)
-        };
-        for (int column = 0; column < static_cast<int>(values.size()); ++column)
-            connections_table_->setItem(static_cast<int>(index), column, cell(values[static_cast<std::size_t>(column)]));
-    }
-
-    const auto& dns_messages = engine_.dns_messages();
-    dns_table_->setRowCount(static_cast<int>(dns_messages.size()));
-    for (std::size_t index = 0U; index < dns_messages.size(); ++index) {
-        const auto& dns = dns_messages[index];
-        QStringList questions;
-        for (const auto& question : dns.message.questions)
-            questions.push_back(qstr(question.name) + " " + qstr(wirescope::dns_type_name(question.type)));
-        QStringList answers;
-        for (const auto& answer : dns.message.answers)
-            answers.push_back(qstr(answer.name) + " → " + qstr(answer.value));
-        const QString direction = qstr(wirescope::endpoint_string(dns.source)) + " → " +
-                                  qstr(wirescope::endpoint_string(dns.destination));
-        const std::array<QString, 6> values{
-            QStringLiteral("0x%1 / #%2").arg(dns.message.id, 4, 16, QLatin1Char('0')).arg(static_cast<qulonglong>(dns.packet_number)), direction,
-            questions.join("; "),
-            questions.isEmpty() ? QStringLiteral("—") : questions.front().section(QLatin1Char(' '), -1),
-            dns.message.response ? qstr(wirescope::dns_rcode_name(dns.message.rcode)) : tr("Query"),
-            answers.join("; ")
-        };
-        for (int column = 0; column < static_cast<int>(values.size()); ++column)
-            dns_table_->setItem(static_cast<int>(index), column, cell(values[static_cast<std::size_t>(column)]));
-    }
-
-    const auto analyses = engine_.application_streams();
-    int row_count = 0;
-    for (const auto& analysis : analyses)
-        row_count += static_cast<int>(analysis.http_messages.size()) + (analysis.tls_client_hello ? 1 : 0);
-    application_table_->setRowCount(row_count);
-    int row = 0;
-    for (const auto& analysis : analyses) {
-        const QString direction = qstr(wirescope::endpoint_string(analysis.source)) + " → " +
-                                  qstr(wirescope::endpoint_string(analysis.destination));
-        for (const auto& message : analysis.http_messages) {
-            const QString summary = message.request
-                ? qstr(message.method) + " " + qstr(message.target)
-                : tr("HTTP %1 %2").arg(static_cast<unsigned int>(message.status)).arg(qstr(message.reason));
-            const std::array<QString, 5> values{
-                QString::number(analysis.index), QStringLiteral("HTTP/1.x"), direction, summary,
-                tr("%1 body bytes · %2")
-                    .arg(static_cast<qulonglong>(message.body_bytes))
-                    .arg(message.complete ? tr("complete") : tr("incomplete"))
+    const int current_tab = tabs_->currentIndex();
+    if (current_tab == 1) {
+        const auto& connections = engine_.tcp_connections().connections();
+        connections_table_->setRowCount(static_cast<int>(connections.size()));
+        for (std::size_t index = 0U; index < connections.size(); ++index) {
+            const auto& connection = connections[index];
+            const auto duration = connection.last_seen_us >= connection.first_seen_us
+                ? connection.last_seen_us - connection.first_seen_us : 0U;
+            const std::array<QString, 8> values{
+                QString::number(static_cast<qulonglong>(connection.id)), qstr(wirescope::endpoint_string(connection.a)),
+                qstr(wirescope::endpoint_string(connection.b)), qstr(wirescope::tcp_state_name(connection.state_a)),
+                qstr(wirescope::tcp_state_name(connection.state_b)), QString::number(static_cast<qulonglong>(connection.packets)),
+                QString::number(static_cast<qulonglong>(connection.bytes)), tr("%1 ms").arg(static_cast<double>(duration) / 1000.0, 0, 'f', 3)
             };
             for (int column = 0; column < static_cast<int>(values.size()); ++column)
-                application_table_->setItem(row, column, cell(values[static_cast<std::size_t>(column)]));
-            ++row;
-        }
-        if (analysis.tls_client_hello) {
-            const auto& tls = *analysis.tls_client_hello;
-            const std::array<QString, 5> values{
-                QString::number(analysis.index), QStringLiteral("TLS ClientHello"), direction,
-                tls.server_name.empty() ? tr("ClientHello without SNI") : qstr(tls.server_name),
-                tr("Versions: %1 · ALPN: %2 · Ciphers: %3")
-                    .arg(join_strings(tls.supported_versions), join_strings(tls.alpn_protocols))
-                    .arg(static_cast<qulonglong>(tls.cipher_suites.size()))
-            };
-            for (int column = 0; column < static_cast<int>(values.size()); ++column)
-                application_table_->setItem(row, column, cell(values[static_cast<std::size_t>(column)]));
-            ++row;
+                connections_table_->setItem(static_cast<int>(index), column, cell(values[static_cast<std::size_t>(column)]));
         }
     }
-    statistics_widget_->setEngine(engine_);
+
+    if (current_tab == 2) {
+        const auto& dns_messages = engine_.dns_messages();
+        dns_table_->setRowCount(static_cast<int>(dns_messages.size()));
+        for (std::size_t index = 0U; index < dns_messages.size(); ++index) {
+            const auto& dns = dns_messages[index];
+            QStringList questions;
+            for (const auto& question : dns.message.questions)
+                questions.push_back(qstr(question.name) + " " + qstr(wirescope::dns_type_name(question.type)));
+            QStringList answers;
+            for (const auto& answer : dns.message.answers)
+                answers.push_back(qstr(answer.name) + " → " + qstr(answer.value));
+            const QString direction = qstr(wirescope::endpoint_string(dns.source)) + " → " +
+                                      qstr(wirescope::endpoint_string(dns.destination));
+            const std::array<QString, 6> values{
+                QStringLiteral("0x%1 / #%2").arg(dns.message.id, 4, 16, QLatin1Char('0')).arg(static_cast<qulonglong>(dns.packet_number)), direction,
+                questions.join("; "),
+                questions.isEmpty() ? QStringLiteral("—") : questions.front().section(QLatin1Char(' '), -1),
+                dns.message.response ? qstr(wirescope::dns_rcode_name(dns.message.rcode)) : tr("Query"),
+                answers.join("; ")
+            };
+            for (int column = 0; column < static_cast<int>(values.size()); ++column)
+                dns_table_->setItem(static_cast<int>(index), column, cell(values[static_cast<std::size_t>(column)]));
+        }
+    }
+
+    if (current_tab == 3) {
+        const auto analyses = engine_.application_streams();
+        int row_count = 0;
+        for (const auto& analysis : analyses)
+            row_count += static_cast<int>(analysis.http_messages.size()) + (analysis.tls_client_hello ? 1 : 0);
+        application_table_->setRowCount(row_count);
+        int row = 0;
+        for (const auto& analysis : analyses) {
+            const QString direction = qstr(wirescope::endpoint_string(analysis.source)) + " → " +
+                                      qstr(wirescope::endpoint_string(analysis.destination));
+            for (const auto& message : analysis.http_messages) {
+                const QString summary = message.request
+                    ? qstr(message.method) + " " + qstr(message.target)
+                    : tr("HTTP %1 %2").arg(static_cast<unsigned int>(message.status)).arg(qstr(message.reason));
+                const std::array<QString, 5> values{
+                    QString::number(analysis.index), QStringLiteral("HTTP/1.x"), direction, summary,
+                    tr("%1 body bytes · %2")
+                        .arg(static_cast<qulonglong>(message.body_bytes))
+                        .arg(message.complete ? tr("complete") : tr("incomplete"))
+                };
+                for (int column = 0; column < static_cast<int>(values.size()); ++column)
+                    application_table_->setItem(row, column, cell(values[static_cast<std::size_t>(column)]));
+                ++row;
+            }
+            if (analysis.tls_client_hello) {
+                const auto& tls = *analysis.tls_client_hello;
+                const std::array<QString, 5> values{
+                    QString::number(analysis.index), QStringLiteral("TLS ClientHello"), direction,
+                    tls.server_name.empty() ? tr("ClientHello without SNI") : qstr(tls.server_name),
+                    tr("Versions: %1 · ALPN: %2 · Ciphers: %3")
+                        .arg(join_strings(tls.supported_versions), join_strings(tls.alpn_protocols))
+                        .arg(static_cast<qulonglong>(tls.cipher_suites.size()))
+                };
+                for (int column = 0; column < static_cast<int>(values.size()); ++column)
+                    application_table_->setItem(row, column, cell(values[static_cast<std::size_t>(column)]));
+                ++row;
+            }
+        }
+    }
+    if (current_tab == 4) statistics_widget_->setEngine(engine_);
     analysis_views_dirty_ = false;
 }
 

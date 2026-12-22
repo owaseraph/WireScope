@@ -109,11 +109,11 @@ Prioritize **wireless device and management relationships** over adding a CLI du
 
 ## Phase 3 — Product hardening
 
-**Status: Planned.**
+**Status: In progress — automated GUI capture lifecycle coverage and source-review-informed hidden-view refresh reduction are implemented on this feature branch; Debug/ASan verification and independent review passed. Physical capture and merge verification remain.**
 
 - **Capture history, memory management and long-running reliability: implemented and verified on `develop`.** `AnalysisEngine` uses 100,000 packet / 128 MiB captured-byte rolling history by default with lifetime counters independent from retention; DNS, TCP and wireless state have separate cardinality/history budgets. The CLI defaults to 100,000 packet summaries and exposes `--history-packets`; exports identify retained scope. GUI packets use a bounded 1,024-packet / 16 MiB handoff, backpressure offline file reads, reject newest live overflow and batch model updates/removals. Core and Qt tests exercise sustained input, queue bounds, offline worker delivery and model notifications.
 - **Live-capture loss accounting: implemented and verified on this feature branch.** Each AF_PACKET socket now returns its session-end `PACKET_STATISTICS` snapshot (`tp_packets`/`tp_drops`) when available, separate from app queue drops, analyzed packets and detail eviction. Syscall-wrapper tests validate successful/unavailable snapshots, reset semantics and binding metadata. This environment denied raw sockets, so real-kernel counter values and physical wireless capture remain unverified.
-- **Recommended next milestone: automated GUI live-capture lifecycle and responsiveness coverage.** Add a controllable capture-source seam to test start, stop, error, queue draining, repeat sessions and displayed loss categories; then improve expensive GUI analysis refreshes based on profiling. Keep physical monitor-interface validation as a separately gated manual hardware check.
+- **Automated GUI capture lifecycle and responsiveness:** a GUI-only injectable capture service feeds the real worker and bounded queue. An optional Qt Test target exercises mixed offline fixtures, ordering, repeated sessions, categorized diagnostics, active stop, socket/application loss presentation, deferred close and GUI event-loop progress. Hidden TCP/DNS/application/Statistics views are no longer reconstructed on each refresh; they update when selected. This does not replace physical capture checks.
 - Add further GUI tests for selection details, stream dialogs and worker shutdown where practical.
 - Improve PCAPNG support and multi-datalink capture only after the datalink abstraction is stable.
 - Improve filter grammar while preserving clear, testable semantics.

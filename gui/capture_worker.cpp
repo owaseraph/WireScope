@@ -10,8 +10,15 @@
 
 CaptureWorker::CaptureWorker(Mode mode, std::string source, bool promiscuous,
                              std::shared_ptr<BoundedCaptureQueue> queue, QObject* parent)
+    : CaptureWorker(mode, std::move(source), promiscuous, std::move(queue),
+                    std::make_shared<SystemCaptureService>(), parent) {}
+
+CaptureWorker::CaptureWorker(Mode mode, std::string source, bool promiscuous,
+                             std::shared_ptr<BoundedCaptureQueue> queue,
+                             std::shared_ptr<CaptureService> service, QObject* parent)
     : QThread(parent), mode_(mode), source_(std::move(source)), promiscuous_(promiscuous),
-      queue_(std::move(queue)) {}
+      queue_(std::move(queue)),
+      service_(service ? std::move(service) : std::make_shared<SystemCaptureService>()) {}
 
 void CaptureWorker::requestStop() noexcept {
     stop_requested_.store(true, std::memory_order_relaxed);
@@ -28,15 +35,11 @@ void CaptureWorker::run() {
     };
 
     bool success = false;
-    if (mode_ == Mode::OfflineFile) {
-        success = wirescope::read_pcap_file(source_, handler, error);
-    } else {
-        success = wirescope::capture_live(
-            source_, promiscuous_, handler,
-            [this] { return stop_requested_.load(std::memory_order_relaxed); },
-            diagnostic, &statistics_
-        );
-    }
+    success = service_->run(mode_ == Mode::OfflineFile
+            ? CaptureService::Mode::OfflineFile : CaptureService::Mode::LiveInterface,
+        source_, promiscuous_, handler,
+        [this] { return stop_requested_.load(std::memory_order_relaxed); },
+        diagnostic, statistics_, error);
     queue_->close();
 
     if (mode_ == Mode::OfflineFile) {
