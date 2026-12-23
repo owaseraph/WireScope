@@ -4,6 +4,11 @@
 /cmake-build*/
 CMakeUserPresets.json
 
+# Local-only OpenCode/Codex instructions and handbook
+/AGENTS.md
+**/AGENTS.md
+/docs/
+
 # Packet captures
 # Ignore personal captures, but keep bundled demo fixtures.
 *.pcap

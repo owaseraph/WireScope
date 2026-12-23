@@ -202,7 +202,7 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 
 ## Planned features
 
-The next planned milestone is physical validation of the existing wireless route on an already configured monitor interface, followed by broader Radiotap metadata. WireScope will not automatically change interface mode or channel. See [`IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for the phased roadmap.
+The next planned milestone is physical validation of the existing wireless route on an already configured monitor interface, followed by broader Radiotap metadata. WireScope will not automatically change interface mode or channel.
 
 ## Project layout
 
