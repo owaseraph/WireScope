@@ -37,6 +37,7 @@ Live and offline capture reads in the GUI run in a worker thread. Captured packe
 - Truncated-packet and malformed-header bounds checks.
 - Configurable TCP idle timeout.
 - Ctrl+C graceful shutdown for live capture.
+- Interface-specific socket activation prevents pre-bind capture from other interfaces; unexpected receive-interface metadata stops capture before analysis.
 
 ### Implemented features — TCP analysis
 
@@ -86,9 +87,11 @@ sudo setcap cap_net_raw+ep ./build/wirescope
 
 Use the exact executable path reported by WireScope; for the GUI, use the `wirescope-gui` executable instead. Rebuilding or replacing the executable removes its file capability, so apply it again when needed. Containers and security policies may still block raw sockets. WireScope only explains the required change; it never runs `sudo`, changes capabilities, or starts itself as root.
 
+Capture-worker exceptions are reported as fatal session errors rather than escaping the Qt worker thread. Pending packets can finish draining and another session can be started. If window close has already been requested, late capture errors do not require dismissing a modal dialog. Error reporting under exhausted memory remains best effort.
+
 ## Prebuilt executable
 
-A Linux x86-64 Release CLI executable is included at `dist/wirescope-linux-x86_64`. It uses the system glibc/libstdc++ runtime. Rebuilding on your own Arch Linux installation is recommended for the most reliable runtime compatibility. The Qt GUI is built locally when `qt6-base` is installed; it is not bundled as a prebuilt executable.
+Source checkouts do not include prebuilt executables. A local workspace may retain an older `dist/wirescope-linux-x86_64`, but its presence does not establish that it matches current source. Build the CLI and optional Qt GUI locally for the most reliable runtime compatibility.
 
 ## Build
 
@@ -161,12 +164,14 @@ Use `--quiet` to suppress per-packet console lines while retaining final analysi
 
 ## Demo captures
 
-Four tiny generated captures are included in `fixtures/`:
+Six tiny synthetic captures are included in `fixtures/`:
 
 - `dns-demo.pcap`: one DNS A query and response for `example.com`.
 - `http-demo.pcap`: one HTTP GET request and a Content-Length response.
 - `tls-clienthello-demo.pcap`: a TLS ClientHello containing SNI (`example.test`), ALPN (`h2`) and a TLS 1.3 supported-version offer.
 - `wireless-radiotap-demo.pcap`: a Radiotap beacon with SSID, channel and signal metadata, followed by a truncated Radiotap record.
+- `wireless-raw-80211-demo.pcap`: raw wireless management/data frames, supported LLC/SNAP application traffic, and a malformed payload.
+- `wireless-relationships-demo.pcap`: management exchanges and incomplete/retried association evidence.
 
 Regenerate them with:
 
@@ -182,27 +187,43 @@ The original local `tcp-test.pcap` and `ipv6-loopback.pcap` referenced in the de
 ./build/wirescope ./ipv6-loopback.pcap
 ```
 
-## Current limitations (not implemented)
+## Capture validation
+
+CTest's Linux capture tests use syscall doubles, not real packet sockets. The optional Qt Test lifecycle suite uses an injected capture service; it covers errors, exception recovery/restart and close during failure with a queued backlog, but does not establish desktop responsiveness under real traffic.
+
+For an explicitly authorized, already configured interface, run the exact capability-enabled executable in a bounded, non-promiscuous session, then repeat:
+
+```bash
+timeout --signal=INT --kill-after=3s 10s \
+  ./build/wirescope --interface wlo1 --no-promiscuous --quiet --history-packets 128
+```
+
+Substitute an interface present on your machine. `timeout` normally returns 124 when its deadline triggers; require WireScope's final summary to confirm orderly stopping. Forced termination is not a cleanup pass. If permission is denied, stop and follow the diagnostic through your administrator; do not assume a different build has the same authorization. Preserve known capability-enabled binaries when building separate validation configurations.
+
+Record these domains separately: final AF_PACKET socket packets/drops, application queue drops (GUI only), analyzed packets, retained packet detail and history evictions. Linux socket packet counts include socket drops; unread packets at stop and userspace filtering/cancellation can also prevent reconciliation with analyzed counts. Zero socket drops does not establish zero NIC/driver loss. Validate GUI selection, live rows, details, tabs, Stop/restart and active close separately; CLI success is not GUI validation. No personal capture needs to be saved.
+
+## Current limitations
 
 - The offline reader preserves classic PCAP network fields; the low 16-bit LinkType selects decoding while upper metadata bits remain preserved. Ethernet, raw IEEE 802.11 (105), and Radiotap (127) PCAP types are decoded. Other types are retained and marked unsupported. PCAPNG remains unsupported.
 - `CapturedPacket` carries a distinct PCAP link type or Linux hardware type, plus Linux `sll_protocol` separately. Linux live capture obtains both from `sockaddr_ll`; the namespaces are not interchangeable.
 - Live capture is Linux-specific and uses `AF_PACKET` raw sockets. Startup diagnostics preserve the failing operation and errno, distinguish permission/interface/socket failures, and provide targeted remediation. Unsupported hardware types are reported and are never passed to the Ethernet decoder.
 - Live AF_PACKET receive uses a 256 KiB buffer and preserves wire length separately if a larger packet is truncated. Timeout setup failures are reported, and RAII closes the socket on every exit.
+- Live timestamps currently record userspace dequeue time, not kernel arrival time. Captured and wire lengths describe AF_PACKET-delivered data; network offloads can differ from physical-wire frames.
 - Offline Radiotap and raw IEEE 802.11 frames are routed through the shared decoder and shown in CLI/GUI packet details. Linux hardware types 801 (raw 802.11) and 803 (Radiotap) also route when reported by AF_PACKET. Available Radiotap channel frequency and signal strength are interpreted, and its FCS-present flag is honored. The GUI Statistics → Wireless view summarizes parsed frame type/subtypes and per-BSSID packet, SSID-byte, channel-frequency and available signal observations. Physical monitor-interface capture has not been verified; no interface mode or channel is changed. Other Radiotap values and raw-802.11 PCAP FCS metadata are not interpreted.
 - Wireless aggregate statistics are available in the shared `AnalysisEngine` API and GUI only. CLI JSON/CSV currently exports wireless metadata per packet and does not provide aggregate wireless reports.
 - For valid, unprotected 802.11 data frames, RFC 1042 LLC/SNAP IPv4 and IPv6 payloads use the existing network/transport analysis. Protected data and non-IP/unknown SNAP payloads remain wireless-only. Wireless data payloads are not decrypted, and bridge-tunnel SNAP OUI variants are not interpreted.
 - The built-in reader rejects capture records larger than 64 MiB.
 - The CLI's built-in no-libpcap filter grammar does not implement parentheses, `or`, CIDR networks, or arbitrary BPF primitives. IP/transport filters can match recognized LLC/SNAP IPv4/IPv6 wireless data; MAC, BSSID and SSID filters are not implemented. Ethernet-compiled libpcap BPF filters skip wireless packets with a warning. Live capture filtering is evaluated in user space.
 - TCP stream reconstruction cannot recover bytes sent before capture began. It retains directional streams independently and does not combine application requests and responses into a single transaction.
-- TCP reassembly buffers are bounded, but packet history and overall analysis state have no retention limit.
+- GUI packet history is bounded to 100,000 records or 128 MiB of captured bytes, with lifetime totals independent of history eviction. The CLI retains up to 100,000 packet summaries by default (`--history-packets N`). DNS/TCP/wireless histories have separate limits. The GUI handoff is bounded to 1,024 packets / 16 MiB; live overflow drops newest packets, while offline reads wait for room (an individually oversized record is rejected). Logical data budgets are not process RSS ceilings.
 - IP fragment reassembly is absent; fragmented transport datagrams are skipped by application analysis. DNS over TCP, DNS over TLS, and DNS over HTTPS are not decoded.
 - HTTP/2 and HTTP/3 are not parsed. TLS decryption and certificate-chain parsing are absent.
 - TLS SNI is available only when visible in a plaintext ClientHello; Encrypted ClientHello is not decoded.
-- There is no automated full GUI workflow test. The offscreen `statistics_widget_tests` target covers wireless Statistics widget population when Qt is available; interactive desktop behavior still needs the manual checklist. Some test source files are not registered with CMake and are not run by the standard CTest suite.
+- Optional offscreen Statistics, packet-model/queue and Qt Test capture-lifecycle targets cover selected GUI behavior. They do not replace real desktop testing. Some legacy test sources are not registered with CMake and are not run by CTest.
 
 ## Planned features
 
-The next planned milestone is physical validation of the existing wireless route on an already configured monitor interface, followed by broader Radiotap metadata. WireScope will not automatically change interface mode or channel.
+The next recommended milestone is wireless interpretation/evidence integrity: protected management bodies, fragmented data and Radiotap padding/FCS handling need stronger conservative decoding before broader protocol coverage. Physical monitor-interface validation remains a separate hardware prerequisite. WireScope will not automatically change interface mode or channel. Loaded-GUI latency and kernel arrival timestamps also remain reliability follow-ups; no sustained-capture throughput claim is made.
 
 ## Project layout
 

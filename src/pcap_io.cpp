@@ -177,7 +177,9 @@ bool capture_live(const std::string& name,bool promiscuous,const PacketHandler& 
   return false;
  }
 
- const int fd=socket(AF_PACKET,SOCK_RAW,htons(ETH_P_ALL));
+  // Protocol zero leaves reception disabled until the interface-specific bind.
+  // Otherwise traffic from any interface can queue during socket setup.
+  const int fd=socket(AF_PACKET,SOCK_RAW,0);
  if(fd<0){
   const int socket_error = errno;
   if (socket_error == EPERM || socket_error == EACCES) {
@@ -319,6 +321,13 @@ bool capture_live(const std::string& name,bool promiscuous,const PacketHandler& 
     set_diagnostic(diagnostic, CaptureErrorCategory::ReceiveFailed, name,
                    "Raw packet receive returned invalid Linux link metadata", 0,
                    "Restart capture and check the Linux packet socket implementation.");
+    return false;
+   }
+   if (packet_address.sll_ifindex != static_cast<int>(idx)) {
+    set_diagnostic(diagnostic, CaptureErrorCategory::ReceiveFailed, name,
+                   "Raw packet receive returned an unexpected interface index " +
+                       std::to_string(packet_address.sll_ifindex), 0,
+                   "Restart capture; packets must come from the selected network interface.");
     return false;
    }
    const auto received_length=static_cast<std::uintmax_t>(n);
