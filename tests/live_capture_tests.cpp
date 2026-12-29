@@ -33,6 +33,7 @@ struct ReceiveStep {
     std::uint16_t protocol{htons(ETH_P_IP)};
     std::uint8_t fill{0x5aU};
     std::vector<std::uint8_t> bytes;
+    int interface_index{7};
 };
 
 ReceiveStep received(ssize_t result) {
@@ -67,6 +68,8 @@ struct State {
     bool bind_metadata_valid{};
     int receive_flags{};
     bool timeout_value_valid{};
+    bool reception_active{};
+    bool socket_closed{};
     std::vector<ReceiveStep> receives;
     std::size_t next_receive{};
 };
@@ -153,6 +156,47 @@ void test_long_interface_name_is_rejected_before_lookup() {
     assert(diagnostic.message.find("too long") != std::string::npos);
     assert(state.socket_calls == 0U && state.close_calls == 0U);
     assert(!statistics.kernel_socket_statistics_available);
+}
+
+void test_receive_interface_must_match_selected_interface() {
+    for (const int index : {0, -1, 8}) {
+        reset();
+        auto step = received(14);
+        step.interface_index = index;
+        state.receives.push_back(step);
+        wirescope::CaptureDiagnostic diagnostic;
+        wirescope::CaptureStatistics statistics;
+        const bool ok = wirescope::capture_live("fake0", false, [](const auto&) {
+            assert(false && "packets from another interface must not reach analysis");
+            return true;
+        }, [] { return false; }, diagnostic, &statistics);
+        assert(!ok && diagnostic.category == wirescope::CaptureErrorCategory::ReceiveFailed);
+        assert(diagnostic.fatal && diagnostic.interface_name == "fake0");
+        assert(diagnostic.message.find("interface index") != std::string::npos);
+        assert(!diagnostic.system_error.has_value());
+        assert(statistics.kernel_socket_statistics_available);
+        assert(state.statistics_calls == 1U);
+        assert_closed_once();
+    }
+}
+
+void test_selected_interface_activation_and_descriptor_lifetime() {
+    reset();
+    state.interface_index = 19U;
+    state.socket_result = 73;
+    auto step = received(14);
+    step.interface_index = 19;
+    state.receives.push_back(step);
+    wirescope::CaptureDiagnostic diagnostic;
+    wirescope::CaptureStatistics statistics;
+    unsigned handled = 0U;
+    const bool ok = wirescope::capture_live("selected0", false, [&](const auto&) {
+        ++handled;
+        return false;
+    }, [] { return false; }, diagnostic, &statistics);
+    assert(ok && handled == 1U && state.bind_metadata_valid);
+    assert(state.statistics_calls == 1U && statistics.kernel_socket_statistics_available);
+    assert_closed_once();
 }
 
 void test_unsupported_hardware_is_retained() {
@@ -437,12 +481,14 @@ void test_exceptions_close_socket() {
     reset();
     state.receives.push_back(received(1));
     bool caught = false;
+    wirescope::CaptureStatistics statistics;
     try {
         wirescope::CaptureDiagnostic diagnostic;
         (void)wirescope::capture_live("fake0", false, [](const auto&) -> bool { throw 17; },
-                                      [] { return false; }, diagnostic);
+                                      [] { return false; }, diagnostic, &statistics);
     } catch (int value) { caught = value == 17; }
     assert(caught);
+    assert(state.statistics_calls == 1U && statistics.kernel_socket_statistics_available);
     assert_closed_once();
 
     reset();
@@ -459,18 +505,23 @@ void test_exceptions_close_socket() {
 
 extern "C" int __wrap_socket(int domain, int type, int protocol) {
     ++state.socket_calls;
-    assert(domain == AF_PACKET && type == SOCK_RAW && protocol == htons(ETH_P_ALL));
+    // A nonzero protocol would activate all-interface reception before bind.
+    assert(domain == AF_PACKET && type == SOCK_RAW && protocol == 0);
     if (state.socket_result < 0) errno = state.socket_error;
     return state.socket_result;
 }
-extern "C" int __wrap_bind(int, const sockaddr* address, socklen_t length) {
+extern "C" int __wrap_bind(int fd, const sockaddr* address, socklen_t length) {
+    assert(fd == state.socket_result && !state.socket_closed && !state.reception_active);
     ++state.bind_calls;
     const auto* packet_address = reinterpret_cast<const sockaddr_ll*>(address);
     state.bind_metadata_valid = address != nullptr &&
         length == static_cast<socklen_t>(sizeof(sockaddr_ll)) &&
-        packet_address->sll_family == AF_PACKET && packet_address->sll_ifindex == 7 &&
+        packet_address->sll_family == AF_PACKET &&
+        packet_address->sll_ifindex == static_cast<int>(state.interface_index) &&
         packet_address->sll_protocol == htons(ETH_P_ALL);
+    assert(state.bind_metadata_valid);
     if (state.bind_fails) errno = state.bind_error;
+    else state.reception_active = true;
     return state.bind_fails ? -1 : 0;
 }
 extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
@@ -507,8 +558,9 @@ extern "C" int __wrap_setsockopt(int, int level, int option, const void* value,
     if (level == SOL_PACKET && option == PACKET_DROP_MEMBERSHIP) ++state.membership_drop_calls;
     return 0;
 }
-extern "C" int __wrap_getsockopt(int, int level, int option, void* value,
-                                   socklen_t* value_length) {
+extern "C" int __wrap_getsockopt(int fd, int level, int option, void* value,
+                                    socklen_t* value_length) {
+    assert(fd == state.socket_result && !state.socket_closed);
     assert(level == SOL_PACKET && option == PACKET_STATISTICS);
     ++state.statistics_calls;
     if (state.statistics_fails) {
@@ -521,8 +573,9 @@ extern "C" int __wrap_getsockopt(int, int level, int option, void* value,
     *value_length = static_cast<socklen_t>(sizeof(state.packet_statistics));
     return 0;
 }
-extern "C" ssize_t __wrap_recvfrom(int, void* buffer, size_t length, int flags,
-                                    sockaddr* address, socklen_t* address_length) {
+extern "C" ssize_t __wrap_recvfrom(int fd, void* buffer, size_t length, int flags,
+                                     sockaddr* address, socklen_t* address_length) {
+    assert(fd == state.socket_result && !state.socket_closed && state.reception_active);
     state.receive_flags = flags;
     assert(state.next_receive < state.receives.size());
     const auto step = state.receives[state.next_receive++];
@@ -542,10 +595,13 @@ extern "C" ssize_t __wrap_recvfrom(int, void* buffer, size_t length, int flags,
     packet_address->sll_family = step.family;
     packet_address->sll_hatype = step.hardware_type;
     packet_address->sll_protocol = step.protocol;
+    packet_address->sll_ifindex = step.interface_index;
     *address_length = step.address_length;
     return step.result;
 }
-extern "C" int __wrap_close(int) {
+extern "C" int __wrap_close(int fd) {
+    assert(fd == state.socket_result && !state.socket_closed);
+    state.socket_closed = true;
     ++state.close_calls;
     return 0;
 }
@@ -558,6 +614,8 @@ int main() {
     test_frame_bytes_lengths_and_network_order();
     test_kernel_statistics_are_read_at_session_end();
     test_long_interface_name_is_rejected_before_lookup();
+    test_receive_interface_must_match_selected_interface();
+    test_selected_interface_activation_and_descriptor_lifetime();
     test_unsupported_hardware_is_retained();
     test_wireless_hardware_types_reach_shared_decoder();
     test_stop_and_handler_false_close_socket();

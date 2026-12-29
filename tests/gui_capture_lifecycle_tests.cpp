@@ -18,11 +18,20 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace {
+
+enum class InjectedFailure { None, StandardException, UnknownException };
+
+void throwIfRequested(InjectedFailure failure) {
+    if (failure == InjectedFailure::StandardException)
+        throw std::runtime_error("injected capture service failure");
+    if (failure == InjectedFailure::UnknownException) throw 17;
+}
 
 struct FakeCaptureState {
     std::mutex mutex;
@@ -30,6 +39,9 @@ struct FakeCaptureState {
     bool block_live{};
     bool finish_when_stopped{};
     bool release_live{};
+    InjectedFailure failure{InjectedFailure::None};
+    std::size_t packets_before_wait{};
+    bool packets_queued{};
     wirescope::CaptureErrorCategory diagnostic_category{
         wirescope::CaptureErrorCategory::RawSocketPermissionDenied};
     std::vector<std::string> fixture_paths;
@@ -49,12 +61,16 @@ public:
         std::vector<std::string> paths;
         bool block_live = false;
         bool finish_when_stopped = false;
+        InjectedFailure failure = InjectedFailure::None;
+        std::size_t packets_before_wait = 0U;
         {
             std::lock_guard lock(state_->mutex);
             ++state_->calls;
             paths = state_->fixture_paths;
             block_live = state_->block_live;
             finish_when_stopped = state_->finish_when_stopped;
+            failure = state_->failure;
+            packets_before_wait = state_->packets_before_wait;
             diagnostic.category = state_->diagnostic_category;
             diagnostic.interface_name = source;
             diagnostic.message = "deterministic fake capture diagnostic category " +
@@ -64,6 +80,7 @@ public:
         }
 
         if (mode == Mode::OfflineFile) {
+            throwIfRequested(failure);
             if (paths.empty()) paths.push_back(source);
             for (const auto& path : paths) {
                 if (!wirescope::read_pcap_file(path, handler, error)) return false;
@@ -72,11 +89,25 @@ public:
             return true;
         }
 
-        if (!block_live) return false;
+        if (!block_live) {
+            throwIfRequested(failure);
+            return false;
+        }
+        wirescope::CapturedPacket packet;
+        packet.bytes.resize(14U);
+        packet.wire_length = 14U;
+        for (std::size_t i = 0U; i < packets_before_wait; ++i) {
+            packet.timestamp_us = static_cast<std::uint64_t>(i + 1U);
+            if (!handler(packet)) break;
+        }
         std::unique_lock lock(state_->mutex);
+        state_->packets_queued = true;
+        state_->changed.notify_all();
         while (!state_->release_live && !(finish_when_stopped && should_stop())) {
             state_->changed.wait_for(lock, std::chrono::milliseconds(5));
         }
+        lock.unlock();
+        throwIfRequested(failure);
         statistics.kernel_socket_statistics_available = true;
         statistics.kernel_socket_packets = 17U;
         statistics.kernel_socket_drops = 3U;
@@ -301,6 +332,95 @@ private slots:
         }
         state->changed.notify_all();
         QTRY_VERIFY_WITH_TIMEOUT(!window.isVisible(), 5000);
+    }
+
+    void workerExceptionsAreReportedAndCanRestart() {
+        for (const auto mode : {CaptureWorker::Mode::OfflineFile,
+                                CaptureWorker::Mode::LiveInterface}) {
+            for (const auto failure : {InjectedFailure::StandardException,
+                                       InjectedFailure::UnknownException}) {
+                auto state = std::make_shared<FakeCaptureState>();
+                state->failure = failure;
+                auto service = std::make_shared<FakeCaptureService>(state);
+                MainWindow window(nullptr, service, fakeInterfaces());
+                QStringList errors;
+                QTimer dismiss_timer;
+                QObject::connect(&dismiss_timer, &QTimer::timeout, [&] {
+                    for (auto* box : window.findChildren<QMessageBox*>()) {
+                        if (!box->isVisible()) continue;
+                        errors.push_back(box->text());
+                        box->accept();
+                    }
+                });
+                dismiss_timer.start(5);
+                window.startCapture(mode, "throwing-service");
+                QTRY_VERIFY_WITH_TIMEOUT(!window.captureRunning(), 5000);
+                QCOMPARE(errors.size(), qsizetype{1});
+                QVERIFY(errors.front().contains(QStringLiteral("unexpectedly")));
+                QVERIFY(errors.front().contains(failure == InjectedFailure::StandardException
+                    ? QStringLiteral("injected capture service failure")
+                    : QStringLiteral("unknown exception")));
+                {
+                    std::lock_guard lock(state->mutex);
+                    state->failure = InjectedFailure::None;
+                }
+                window.startCapture(CaptureWorker::Mode::OfflineFile,
+                                    fixture("dns-demo.pcap").toStdString());
+                QTRY_VERIFY_WITH_TIMEOUT(!window.captureRunning(), 5000);
+                QCOMPARE(window.packetModel()->rowCount(), 2);
+                QCOMPARE(callCount(state), 2);
+                QCOMPARE(errors.size(), qsizetype{1});
+            }
+        }
+    }
+
+    void closeDuringFailureDoesNotRequireDialogDismissal() {
+        for (const auto failure : {InjectedFailure::None, InjectedFailure::StandardException}) {
+            auto state = std::make_shared<FakeCaptureState>();
+            state->block_live = true;
+            state->diagnostic_category = wirescope::CaptureErrorCategory::ReceiveFailed;
+            state->failure = failure;
+            state->packets_before_wait = 1024U;
+            auto service = std::make_shared<FakeCaptureService>(state);
+            MainWindow window(nullptr, service, fakeInterfaces());
+            ReleaseLiveCaptureOnExit release_on_exit(state);
+            window.show();
+            window.startCapture(CaptureWorker::Mode::LiveInterface, "delayed-failure");
+            {
+                // Hold GUI delivery until a full handoff is ready, so completion
+                // requires more than its two immediate drain batches.
+                std::unique_lock lock(state->mutex);
+                const bool queued = state->changed.wait_for(lock, std::chrono::seconds(2), [&] {
+                    return state->packets_queued;
+                });
+                QVERIFY(queued);
+            }
+            window.close();
+            QVERIFY(window.isVisible());
+
+            // Dismiss unexpected dialogs only to make a regression fail rather than hang.
+            int visible_dialogs = 0;
+            QTimer dialog_watchdog;
+            QObject::connect(&dialog_watchdog, &QTimer::timeout, [&] {
+                for (auto* box : window.findChildren<QMessageBox*>()) {
+                    if (!box->isVisible()) continue;
+                    ++visible_dialogs;
+                    box->accept();
+                }
+            });
+            dialog_watchdog.start(5);
+            {
+                std::lock_guard lock(state->mutex);
+                state->release_live = true;
+            }
+            state->changed.notify_all();
+            QTRY_VERIFY_WITH_TIMEOUT(!window.isVisible(), 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(!window.captureRunning(), 5000);
+            QTest::qWait(50);
+            QCOMPARE(visible_dialogs, 0);
+            QCOMPARE(window.analysisEngine().counters().packets_analyzed, std::uint64_t{1024U});
+            QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("error")));
+        }
     }
 
     void stopOfActiveLiveCaptureReturnsAndKeepsGuiResponsive() {

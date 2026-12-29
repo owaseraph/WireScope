@@ -6,6 +6,7 @@
 #include <QCoreApplication>
 #include <QString>
 
+#include <exception>
 #include <utility>
 
 CaptureWorker::CaptureWorker(Mode mode, std::string source, bool promiscuous,
@@ -34,19 +35,31 @@ void CaptureWorker::run() {
         return !stop_requested_.load(std::memory_order_relaxed);
     };
 
-    bool success = false;
-    success = service_->run(mode_ == Mode::OfflineFile
+    QString message;
+    bool fatal = false;
+    try {
+        const bool success = service_->run(mode_ == Mode::OfflineFile
             ? CaptureService::Mode::OfflineFile : CaptureService::Mode::LiveInterface,
-        source_, promiscuous_, handler,
-        [this] { return stop_requested_.load(std::memory_order_relaxed); },
-        diagnostic, statistics_, error);
-    queue_->close();
+            source_, promiscuous_, handler,
+            [this] { return stop_requested_.load(std::memory_order_relaxed); },
+            diagnostic, statistics_, error);
 
-    if (mode_ == Mode::OfflineFile) {
-        emit captureCompleted(success ? QString{} : QString::fromStdString(error), !success);
-        return;
+        if (mode_ == Mode::OfflineFile) {
+            message = success ? QString{} : QString::fromStdString(error);
+            fatal = !success;
+        } else {
+            message = QString::fromStdString(wirescope::format_capture_diagnostic(
+                diagnostic, QCoreApplication::applicationFilePath().toStdString()));
+            fatal = diagnostic.fatal;
+        }
+    } catch (const std::exception& exception) {
+        message = tr("Capture failed unexpectedly: %1")
+            .arg(QString::fromUtf8(exception.what()));
+        fatal = true;
+    } catch (...) {
+        message = tr("Capture failed unexpectedly: unknown exception.");
+        fatal = true;
     }
-    const auto message = wirescope::format_capture_diagnostic(
-        diagnostic, QCoreApplication::applicationFilePath().toStdString());
-    emit captureCompleted(QString::fromStdString(message), diagnostic.fatal);
+    queue_->close();
+    emit captureCompleted(message, fatal);
 }

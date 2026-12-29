@@ -406,8 +406,10 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    // Keep shutdown intent latched while completion callbacks and queued packets
+    // can still be delivered, including after the window has been hidden.
+    close_when_worker_stops_ = true;
     if (worker_ != nullptr && worker_->isRunning()) {
-        close_when_worker_stops_ = true;
         worker_->requestStop();
         if (capture_queue_) capture_queue_->close();
         event->ignore();
@@ -442,6 +444,7 @@ void MainWindow::startLiveCapture() {
 void MainWindow::startCapture(CaptureWorker::Mode mode, const std::string& source,
                               bool promiscuous) {
     if (capture_running_ || source.empty()) return;
+    close_when_worker_stops_ = false;
     capture_queue_ = std::make_shared<BoundedCaptureQueue>();
     packet_ingest_failures_ = 0U;
     capture_completion_received_ = false;
@@ -551,7 +554,7 @@ void MainWindow::drainCaptureQueue() {
                 statusBar()->showMessage(tr("Capture %1: %2; %3")
                     .arg(capture_completion_fatal_ ? tr("error") : tr("warning"),
                          capture_completion_message_, kernel_status));
-                if (capture_completion_fatal_)
+                if (capture_completion_fatal_ && !close_when_worker_stops_)
                     QMessageBox::critical(this, tr("Capture could not be completed"),
                                           capture_completion_message_);
             } else {
@@ -589,7 +592,6 @@ void MainWindow::handleWorkerStopped() {
     }
     drainCaptureQueue();
     if (close_when_worker_stops_) {
-        close_when_worker_stops_ = false;
         close();
     }
 }
