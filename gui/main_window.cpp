@@ -7,6 +7,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QByteArray>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -41,6 +42,7 @@
 #include <QPlainTextEdit>
 #include <QKeySequence>
 #include <QVBoxLayout>
+#include <QVariant>
 #include <QHBoxLayout>
 #include <QSplitter>
 #include <utility>
@@ -97,7 +99,7 @@ QString ieee80211_type_text(wirescope::Ieee80211FrameType type) {
 }
 
 QString escaped_ssid(const std::vector<std::uint8_t>& bytes) {
-    if (bytes.empty()) return QObject::tr("<empty / hidden SSID>");
+    if (bytes.empty()) return QObject::tr("<zero-length SSID; wildcard in probe requests>");
 
     QString result;
     for (const std::uint8_t byte : bytes) {
@@ -162,6 +164,83 @@ QString hex_dump(const std::vector<std::uint8_t>& bytes) {
         output += QString::fromStdString(line.str()) + " |" + ascii + "|\n";
     }
     return output;
+}
+
+void refresh_wireless_reassembly_details(QTreeWidget* tree,
+                                         const wirescope::PacketRecord& record,
+                                         const wirescope::WirelessReassembler& reassembler) {
+    if (!record.wireless_fragment) return;
+    QTreeWidgetItem* derived = nullptr;
+    for (int index = 0; index < tree->topLevelItemCount(); ++index) {
+        auto* item = tree->topLevelItem(index);
+        if (item->data(0, Qt::UserRole).toString() == QStringLiteral("wireless_reassembly") &&
+            item->data(0, Qt::UserRole + 1).toULongLong() == record.number) {
+            derived = item;
+            break;
+        }
+    }
+    if (derived == nullptr) return;
+
+    const auto& results = reassembler.results();
+    const auto found = std::find_if(results.begin(), results.end(), [&](const auto& result) {
+        return result.id == record.wireless_fragment->reassembly_id;
+    });
+    std::vector<std::pair<QString, QString>> fields;
+    QByteArray payload;
+    if (found == results.end()) {
+        fields.emplace_back(QObject::tr("Current result"),
+            QObject::tr("Pending or result detail unavailable/evicted"));
+    } else {
+        const auto numbers = [](const auto& values) {
+            QStringList text;
+            for (const auto value : values)
+                text.push_back(QString::number(static_cast<qulonglong>(value)));
+            return text.join(QStringLiteral(", "));
+        };
+        fields.emplace_back(QObject::tr("Current result"),
+            QString::fromLatin1(wirescope::interpretation_status_name(found->status)));
+        fields.emplace_back(QObject::tr("Result reason"), qstr(found->reason));
+        fields.emplace_back(QObject::tr("Original contributor packet IDs"), numbers(found->packet_numbers));
+        fields.emplace_back(QObject::tr("Contributor fragment numbers"), numbers(found->fragment_numbers));
+        fields.emplace_back(QObject::tr("Missing fragments"), found->missing_fragments.empty()
+            ? QObject::tr("None") : numbers(found->missing_fragments));
+        fields.emplace_back(QObject::tr("Trigger packet ID (not a contributor)"), found->trigger_packet_number
+            ? QString::number(static_cast<qulonglong>(*found->trigger_packet_number)) : QObject::tr("Not applicable"));
+        fields.emplace_back(QObject::tr("Trigger fragment number"), found->trigger_fragment_number
+            ? QString::number(static_cast<unsigned int>(*found->trigger_fragment_number)) : QObject::tr("Not applicable"));
+        fields.emplace_back(QObject::tr("Derived payload length"),
+            QObject::tr("%1 bytes; excluded from capture/TCP/DNS totals")
+                .arg(static_cast<qulonglong>(found->payload.size())));
+        if (found->decoded) fields.emplace_back(QObject::tr("Derived network interpretation"),
+            qstr(wirescope::packet_info_string(*found->decoded)));
+        if (!found->payload.empty()) payload = QByteArray(
+            reinterpret_cast<const char*>(found->payload.data()),
+            static_cast<qsizetype>(found->payload.size()));
+    }
+
+    // Only one selected result is compared, once per drain batch/refresh. Its
+    // bounded snapshot avoids rebuilding any tree or reformatting hex when an
+    // unrelated packet arrives; eviction and late invalidation change it too.
+    QVariantList state;
+    for (const auto& [label, value] : fields) {
+        state.push_back(label);
+        state.push_back(value);
+    }
+    state.push_back(payload);
+    if (derived->data(0, Qt::UserRole + 2) == QVariant(state)) return;
+    derived->setData(0, Qt::UserRole + 2, state);
+    // The first two children are immutable ingestion-time observations.
+    while (derived->childCount() > 2) delete derived->takeChild(2);
+    for (const auto& [label, value] : fields) add_detail(tree, label, value, derived);
+    if (found != results.end() && !found->payload.empty())
+        add_detail(tree, QObject::tr("Derived LLC/MSDU bytes"), hex_dump(found->payload), derived);
+}
+
+void refresh_selected_wireless_details(QTreeWidget* tree, QTableView* table,
+                                       PacketTableModel* model,
+                                       const wirescope::WirelessReassembler& reassembler) {
+    if (const auto* record = model->packetAt(table->currentIndex().row()))
+        refresh_wireless_reassembly_details(tree, *record, reassembler);
 }
 
 QString join_strings(const std::vector<std::string>& values) {
@@ -296,11 +375,13 @@ MainWindow::MainWindow(QWidget* parent, std::shared_ptr<CaptureService> capture_
     packet_table_->setColumnWidth(5, 85);
 
     packet_details_ = new QTreeWidget(packet_page);
+    packet_details_->setObjectName(QStringLiteral("packetDetails"));
     packet_details_->setColumnCount(2);
     packet_details_->setHeaderLabels({tr("Protocol layer / field"), tr("Value")});
     packet_details_->header()->setStretchLastSection(true);
     packet_details_->setColumnWidth(0, 270);
     hex_view_ = new QPlainTextEdit(packet_page);
+    hex_view_->setObjectName(QStringLiteral("packetHexView"));
     hex_view_->setReadOnly(true);
     hex_view_->setLineWrapMode(QPlainTextEdit::NoWrap);
     hex_view_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -342,6 +423,7 @@ MainWindow::MainWindow(QWidget* parent, std::shared_ptr<CaptureService> capture_
     tabs_->addTab(statistics_widget_, tr("Statistics"));
 
     refresh_timer_ = new QTimer(this);
+    refresh_timer_->setObjectName(QStringLiteral("analysisRefreshTimer"));
     refresh_timer_->setInterval(750);
     connect(refresh_timer_, &QTimer::timeout, this, [this] {
         if (capture_running_ && live_capture_session_) {
@@ -522,6 +604,8 @@ void MainWindow::drainCaptureQueue() {
         if (selected_row >= 0) packet_table_->selectRow(selected_row);
         else if (selected_number != 0U) { packet_details_->clear(); hex_view_->clear(); }
         packet_model_->appendPackets(first_number, last_number);
+        refresh_selected_wireless_details(packet_details_, packet_table_, packet_model_,
+                                          engine_.wireless_reassembly());
         analysis_views_dirty_ = true;
         packet_count_label_->setText(tr("%1 received · %2 analyzed · %3 retained · %4 evicted · %5 app dropped")
             .arg(static_cast<qulonglong>(capture_queue_->received_packets()))
@@ -536,6 +620,8 @@ void MainWindow::drainCaptureQueue() {
             .arg(static_cast<qulonglong>(engine_.retained_packet_bytes())));
     }
     if (capture_queue_->closed() && capture_queue_->size() == 0U) {
+        engine_.finish_wireless_reassembly();
+        analysis_views_dirty_ = true;
         drain_timer_->stop();
         const QString kernel_status = live_capture_session_
             ? (capture_statistics_.kernel_socket_statistics_available
@@ -613,6 +699,22 @@ void MainWindow::populatePacketDetails(const wirescope::PacketRecord& record) {
     const auto& packet = record.decoded;
     if (packet.wireless) {
         const auto& wireless = *packet.wireless;
+        auto* interpretation = add_detail(packet_details_, tr("Wireless interpretation"),
+            QString::fromLatin1(wirescope::interpretation_status_name(wireless.interpretation)));
+        add_detail(packet_details_, tr("Reason"), qstr(wireless.interpretation_reason), interpretation);
+        add_detail(packet_details_, tr("FCS presence"),
+            QString::fromLatin1(wirescope::fcs_presence_name(wireless.fcs_presence)), interpretation);
+        add_detail(packet_details_, tr("FCS validation"),
+            QString::fromLatin1(wirescope::fcs_validation_name(wireless.fcs_validation)), interpretation);
+        add_detail(packet_details_, tr("FCS metadata source"), qstr(wireless.fcs_source), interpretation);
+        add_detail(packet_details_, tr("Captured FCS bytes"),
+            QString::number(static_cast<qulonglong>(wireless.captured_fcs_bytes)), interpretation);
+        add_detail(packet_details_, tr("Data padding indicated"), wireless.data_padding ? tr("Yes") : tr("No"), interpretation);
+        add_detail(packet_details_, tr("Body boundary (capture offsets)"), wireless.body_offset
+            ? tr("%1–%2 (exclusive end)").arg(static_cast<qulonglong>(*wireless.body_offset))
+                .arg(static_cast<qulonglong>(wireless.body_end)) : tr("Unavailable"), interpretation);
+        add_detail(packet_details_, tr("Evidence policy"), wireless.evidence_eligible
+            ? tr("Eligible visible fields only; not authenticated") : tr("Excluded"), interpretation);
         if (wireless.radiotap) {
             const auto& radiotap = *wireless.radiotap;
             auto* node = add_detail(packet_details_, tr("Radiotap"), QString{});
@@ -630,6 +732,9 @@ void MainWindow::populatePacketDetails(const wirescope::PacketRecord& record) {
             const auto& frame = *wireless.ieee80211;
             auto* node = add_detail(packet_details_, tr("IEEE 802.11"), QString{});
             add_detail(packet_details_, tr("Status"), ieee80211_status_text(frame.status), node);
+            add_detail(packet_details_, tr("Body interpretation"),
+                QString::fromLatin1(wirescope::interpretation_status_name(frame.body_status)), node);
+            add_detail(packet_details_, tr("Body reason"), qstr(frame.body_reason), node);
             add_detail(packet_details_, tr("Type / subtype"), tr("%1 / %2")
                 .arg(ieee80211_type_text(frame.type)).arg(static_cast<unsigned int>(frame.subtype)), node);
             add_detail(packet_details_, tr("Header length"), tr("%1 bytes").arg(static_cast<qulonglong>(frame.header_length)), node);
@@ -641,6 +746,14 @@ void MainWindow::populatePacketDetails(const wirescope::PacketRecord& record) {
             add_detail(packet_details_, tr("Power management"), frame.power_management ? tr("Set") : tr("Not set"), node);
             add_detail(packet_details_, tr("More data"), frame.more_data ? tr("Set") : tr("Not set"), node);
             add_detail(packet_details_, tr("Order"), frame.order ? tr("Set") : tr("Not set"), node);
+            const auto optional_number = [](auto value) {
+                return value ? QString::number(static_cast<unsigned int>(*value)) : QObject::tr("Unavailable");
+            };
+            add_detail(packet_details_, tr("Sequence number"), optional_number(frame.sequence_number), node);
+            add_detail(packet_details_, tr("Fragment number"), optional_number(frame.fragment_number), node);
+            add_detail(packet_details_, tr("QoS TID"), optional_number(frame.qos_tid), node);
+            add_detail(packet_details_, tr("Management status"), optional_number(frame.management_status_code), node);
+            add_detail(packet_details_, tr("Management reason"), optional_number(frame.management_reason_code), node);
 
             const auto add_mac = [&](const QString& label, const std::optional<wirescope::MacAddress>& address) {
                 add_detail(packet_details_, label, address
@@ -659,6 +772,17 @@ void MainWindow::populatePacketDetails(const wirescope::PacketRecord& record) {
                     ? tr("Unavailable / not present") : tr("Not applicable");
             add_detail(packet_details_, tr("SSID"), ssid_text, node);
             if (!frame.error.empty()) add_detail(packet_details_, tr("Parser detail"), qstr(frame.error), node);
+        }
+        if (record.wireless_fragment) {
+            const auto& observation = *record.wireless_fragment;
+            auto* derived = add_detail(packet_details_, tr("Derived MSDU reassembly (not a captured frame)"),
+                tr("ID %1").arg(static_cast<qulonglong>(observation.reassembly_id)));
+            derived->setData(0, Qt::UserRole, QStringLiteral("wireless_reassembly"));
+            derived->setData(0, Qt::UserRole + 1, static_cast<qulonglong>(record.number));
+            add_detail(packet_details_, tr("Observation at ingestion"),
+                QString::fromLatin1(wirescope::interpretation_status_name(observation.status)), derived);
+            add_detail(packet_details_, tr("Observation reason"), qstr(observation.reason), derived);
+            refresh_wireless_reassembly_details(packet_details_, record, engine_.wireless_reassembly());
         }
     } else {
         auto* ethernet = add_detail(packet_details_, tr("Ethernet II"), QString{});
@@ -952,6 +1076,8 @@ void MainWindow::populateHexView(const wirescope::PacketRecord& record) {
 }
 
 void MainWindow::refreshAnalysisViews() {
+    refresh_selected_wireless_details(packet_details_, packet_table_, packet_model_,
+                                      engine_.wireless_reassembly());
     packet_count_label_->setText(tr("%1 received · %2 analyzed · %3 retained · %4 evicted · %5 app dropped")
         .arg(static_cast<qulonglong>(capture_queue_ ? capture_queue_->received_packets() : 0U))
         .arg(static_cast<qulonglong>(engine_.counters().packets_analyzed))

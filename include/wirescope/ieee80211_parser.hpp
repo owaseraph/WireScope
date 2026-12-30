@@ -1,5 +1,7 @@
 #pragma once
 
+#include "wirescope/wireless_interpretation.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -27,8 +29,17 @@ enum class Ieee80211FrameType : std::uint8_t {
     Extension = 3U,
 };
 
+struct Ieee80211ParseOptions {
+    // Capture padding aligns the body relative to the start of the MAC frame.
+    bool data_padding{};
+    // False when capture metadata makes body interpretation unreliable.
+    bool body_available{true};
+};
+
 struct Ieee80211Frame {
     Ieee80211ParseStatus status{Ieee80211ParseStatus::InvalidFrame};
+    InterpretationStatus body_status{InterpretationStatus::Malformed};
+    std::string body_reason;
     Ieee80211FrameType type{Ieee80211FrameType::Management};
     std::uint8_t subtype{};
     std::uint16_t duration{};
@@ -40,7 +51,16 @@ struct Ieee80211Frame {
     bool more_data{};
     bool protected_frame{};
     bool order{};
+    // False for truncated headers and unsupported management +HTC layouts.
+    bool header_complete{};
     std::size_t header_length{};
+    // Includes capture padding. Only usable with a complete supported header
+    // and a non-truncated parse result; body_status gates interpretation.
+    std::size_t payload_offset{};
+    std::optional<std::uint8_t> qos_tid;
+    bool amsdu_present{};
+    // QoS bit 8 is treated conservatively; its meaning is context-dependent.
+    bool mesh_control_present{};
     std::optional<std::uint16_t> sequence_number;
     std::optional<std::uint8_t> fragment_number;
     std::optional<std::uint16_t> management_status_code;
@@ -59,10 +79,13 @@ struct Ieee80211Frame {
 };
 
 // Parses one 802.11 MAC frame, including selected validated management fields.
+// Ok describes structural success, not decrypted or authenticated content.
+// Protected, fragmented and unsupported bodies retain header observations.
 // Address roles remain empty when a frame type does not define them or they
 // are ambiguous.
 [[nodiscard]] Ieee80211Frame parse_ieee80211_frame(
-    std::span<const std::uint8_t> bytes
+    std::span<const std::uint8_t> bytes,
+    Ieee80211ParseOptions options = {}
 );
 
 } // namespace wirescope

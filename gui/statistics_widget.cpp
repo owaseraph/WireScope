@@ -92,7 +92,7 @@ QString frame_subtype_name(wirescope::Ieee80211FrameType type, std::uint8_t subt
 }
 
 QString format_ssid(const std::vector<std::uint8_t>& ssid) {
-    if (ssid.empty()) return QObject::tr("<hidden>");
+    if (ssid.empty()) return QObject::tr("<zero-length; wildcard in probe requests>");
     QString hex;
     hex.reserve(static_cast<qsizetype>(ssid.size() * 2U));
     constexpr char digits[] = "0123456789abcdef";
@@ -336,6 +336,17 @@ StatisticsWidget::StatisticsWidget(QWidget* parent) : QWidget(parent) {
     wireless_pair_table_->horizontalHeader()->setStretchLastSection(true);
     relationship_tabs->addTab(wireless_pair_table_, tr("Station / BSSID summaries"));
     wireless_tabs->addTab(relationship_tabs, tr("Device / management evidence"));
+    wireless_reassembly_table_ = new QTableWidget(wireless_tabs);
+    wireless_reassembly_table_->setObjectName(QStringLiteral("wirelessReassemblyTable"));
+    wireless_reassembly_table_->setColumnCount(8);
+    wireless_reassembly_table_->setHorizontalHeaderLabels({tr("Derived ID"), tr("Status"),
+        tr("Sequence / TID"), tr("Contributor packet IDs"), tr("MSDU bytes"),
+        tr("Trigger packet ID"), tr("Trigger fragment"), tr("Reason / missing fragments")});
+    wireless_reassembly_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    wireless_reassembly_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    wireless_reassembly_table_->horizontalHeader()->setStretchLastSection(true);
+    wireless_reassembly_table_->setToolTip(tr("Derived MSDUs are not additional captured packets and are not fed to TCP/DNS analysis. Trigger IDs identify rejection/conflict events, not accepted contributors. Source detail may have been evicted."));
+    wireless_tabs->addTab(wireless_reassembly_table_, tr("Derived MSDUs / incomplete fragments"));
     wireless_layout->addWidget(wireless_tabs);
     detail_tabs_->addTab(wireless_page, tr("Wireless"));
     layout->addWidget(detail_tabs_, 2);
@@ -465,6 +476,28 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
             .arg(static_cast<qulonglong>(engine.retention_policy().max_wireless_relationships)));
 
     const auto& wireless = engine.wireless_statistics();
+    const auto& reassembly = engine.wireless_reassembly();
+    const auto& results = reassembly.results();
+    wireless_reassembly_table_->setRowCount(static_cast<int>(results.size()));
+    for (std::size_t i = 0U; i < results.size(); ++i) {
+        const auto& result = results[i];
+        QStringList sources;
+        for (const auto number : result.packet_numbers) sources.push_back(QString::number(static_cast<qulonglong>(number)));
+        QStringList missing;
+        for (const auto number : result.missing_fragments) missing.push_back(QString::number(number));
+        const std::array<QString, 8> values{
+            QString::number(static_cast<qulonglong>(result.id)),
+            QString::fromLatin1(wirescope::interpretation_status_name(result.status)),
+            tr("%1 / %2").arg(result.sequence_number).arg(result.qos_tid ? QString::number(*result.qos_tid) : tr("non-QoS")),
+            sources.join(QStringLiteral(", ")),
+            QString::number(static_cast<qulonglong>(result.payload.size())),
+            result.trigger_packet_number ? QString::number(static_cast<qulonglong>(*result.trigger_packet_number)) : QStringLiteral("—"),
+            result.trigger_fragment_number ? QString::number(static_cast<unsigned int>(*result.trigger_fragment_number)) : QStringLiteral("—"),
+            QString::fromStdString(result.reason) + (missing.empty() ? QString{} : tr("; missing: %1").arg(missing.join(QStringLiteral(", "))))
+        };
+        for (int column = 0; column < static_cast<int>(values.size()); ++column)
+            wireless_reassembly_table_->setItem(static_cast<int>(i), column, readonly_cell(values[static_cast<std::size_t>(column)]));
+    }
     wireless_frame_table_->setRowCount(static_cast<int>(wireless.frame_counts.size()));
     for (std::size_t index = 0U; index < wireless.frame_counts.size(); ++index) {
         const auto& count = wireless.frame_counts[index];
@@ -548,6 +581,17 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
             .arg(static_cast<qulonglong>(engine.counters().wireless_devices_not_tracked))
             .arg(static_cast<qulonglong>(engine.counters().wireless_relationships_not_tracked)));
     }
+    wireless_status_label_->setText(wireless_status_label_->text() + tr(
+        " Known bad-FCS frames are excluded. Body evidence requires supported plaintext interpretation; signal samples mix transmitters. Derived MSDUs: %1 completion events (including later invalidations), %2 incomplete, %3 ambiguous, %4 resource-rejected, %5 duplicate retries; %6 retained results, %7 evicted; %8 buffered sessions / %9 bytes. No CRC verification or decryption.")
+        .arg(static_cast<qulonglong>(reassembly.counters().completed))
+        .arg(static_cast<qulonglong>(reassembly.counters().incomplete))
+        .arg(static_cast<qulonglong>(reassembly.counters().ambiguous))
+        .arg(static_cast<qulonglong>(reassembly.counters().resource_rejected))
+        .arg(static_cast<qulonglong>(reassembly.counters().duplicates))
+        .arg(static_cast<qulonglong>(results.size()))
+        .arg(static_cast<qulonglong>(reassembly.counters().results_evicted))
+        .arg(static_cast<qulonglong>(reassembly.session_count()))
+        .arg(static_cast<qulonglong>(reassembly.buffered_bytes())));
 
     const auto& evidence = engine.wireless_relationship_evidence();
     constexpr std::size_t relationship_rows_limit = 1000U;
@@ -563,6 +607,9 @@ void StatisticsWidget::setEngine(const wirescope::AnalysisEngine& engine) {
         QString details;
         if (item.status_code) details = tr("status %1").arg(*item.status_code);
         if (item.reason_code) details = tr("reason %1").arg(*item.reason_code);
+        details += tr("; body %1; FCS %2 (not authenticated)")
+            .arg(QString::fromLatin1(wirescope::interpretation_status_name(item.body_interpretation)))
+            .arg(QString::fromLatin1(wirescope::fcs_validation_name(item.fcs_validation)));
         const std::array<QString, 6> values{
             mac(item.station), mac(item.bssid), wireless_evidence_name(item.kind),
             QString::number(static_cast<qulonglong>(item.packet_number)), ssid,

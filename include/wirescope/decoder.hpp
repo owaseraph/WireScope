@@ -10,6 +10,7 @@
 #include "wirescope/link_type.hpp"
 #include "wirescope/ieee80211_parser.hpp"
 #include "wirescope/radiotap_parser.hpp"
+#include "wirescope/wireless_interpretation.hpp"
 
 namespace wirescope {
 
@@ -91,6 +92,19 @@ struct WirelessPacketInfo {
     std::optional<std::size_t> network_payload_offset;
     std::optional<std::uint16_t> channel_frequency_mhz;
     std::optional<std::int8_t> signal_dbm;
+    InterpretationStatus interpretation{InterpretationStatus::MetadataUnavailable};
+    std::string interpretation_reason;
+    FcsPresence fcs_presence{FcsPresence::Unknown};
+    FcsValidation fcs_validation{FcsValidation::Unavailable};
+    std::string fcs_source{"unavailable"};
+    std::size_t captured_fcs_bytes{};
+    bool data_padding{};
+    // Absolute offsets into original captured bytes, excluding any trailing FCS.
+    std::size_t frame_offset{};
+    std::size_t body_end{};
+    std::optional<std::size_t> body_offset;
+    bool body_complete{};
+    bool evidence_eligible{};
 };
 
 struct PacketSummary {
@@ -112,6 +126,9 @@ struct PacketSummary {
 );
 [[nodiscard]] PacketSummary decode_packet(LinkType link_type, std::span<const std::uint8_t> bytes,
                                            std::size_t wire_length);
+// Decode an independently reassembled MSDU, beginning with RFC1042 LLC/SNAP.
+// This is derived data, not a captured frame or an additional wire packet.
+[[nodiscard]] PacketSummary decode_wireless_msdu(std::span<const std::uint8_t> payload);
 [[nodiscard]] std::string format_mac(std::span<const std::uint8_t, 6> address);
 [[nodiscard]] std::string format_ipv4(std::span<const std::uint8_t, 4> address);
 [[nodiscard]] std::string format_ipv6(std::span<const std::uint8_t, 16> address);

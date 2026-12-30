@@ -12,6 +12,7 @@ namespace {
 using Bytes = std::vector<std::uint8_t>;
 using wirescope::Ieee80211FrameType;
 using wirescope::Ieee80211ParseStatus;
+using wirescope::InterpretationStatus;
 
 void put_address(Bytes& bytes, std::size_t offset, std::uint8_t first) {
     for (std::size_t i = 0U; i < 6U; ++i) {
@@ -220,6 +221,275 @@ void test_flags_and_invalid_or_truncated_frames() {
     assert(unsupported.type == Ieee80211FrameType::Extension);
 }
 
+void assert_no_management_body(const wirescope::Ieee80211Frame& frame) {
+    assert(!frame.ssid);
+    assert(!frame.management_status_code);
+    assert(!frame.management_reason_code);
+    assert(!frame.authentication_algorithm);
+    assert(!frame.authentication_transaction);
+}
+
+void test_protected_management_is_opaque() {
+    // Include supported and unknown subtypes, bodies resembling valid fields,
+    // malformed IEs, and a bodyless captured header. None is plaintext input.
+    for (std::uint8_t subtype = 0U; subtype < 16U; ++subtype) {
+        for (const std::size_t body_length : {0U, 1U, 2U, 6U, 12U, 20U}) {
+            auto bytes = make_management(subtype, body_length);
+            bytes[1U] = 0x40U;
+            const auto frame = wirescope::parse_ieee80211_frame(bytes);
+            assert(frame.status == Ieee80211ParseStatus::Ok);
+            assert(frame.header_complete);
+            assert(frame.header_length == 24U);
+            assert(frame.payload_offset == 24U);
+            assert(frame.body_status == InterpretationStatus::Protected);
+            assert(!frame.body_reason.empty());
+            assert(frame.error.empty());
+            assert(frame.address1 && frame.address2 && frame.address3);
+            assert(frame.receiver == frame.address1);
+            assert(frame.transmitter == frame.address2);
+            assert_no_management_body(frame);
+        }
+    }
+}
+
+void test_fragmented_management_is_not_a_complete_body() {
+    for (const auto subtype : std::array<std::uint8_t, 5>{0U, 1U, 8U, 11U, 12U}) {
+        for (const bool more_fragments : {false, true}) {
+            auto bytes = make_management(subtype, 0U);
+            bytes[1U] = more_fragments ? 0x04U : 0U;
+            bytes[22U] = more_fragments ? 0x30U : 0x31U;
+            bytes[23U] = 0x12U;
+            const auto frame = wirescope::parse_ieee80211_frame(bytes);
+            assert(frame.status == Ieee80211ParseStatus::Ok);
+            assert(frame.header_complete);
+            assert(frame.sequence_number == 0x123U);
+            assert(frame.fragment_number == (more_fragments ? 0U : 1U));
+            assert(frame.body_status == InterpretationStatus::FragmentPending);
+            assert_no_management_body(frame);
+        }
+    }
+}
+
+void test_plain_management_and_group_integrity_body_remain_readable() {
+    auto authentication = make_management(11U, 6U);
+    authentication[24U] = 3U; // SAE is not synonymous with an encrypted body.
+    authentication[26U] = 2U;
+    auto parsed = wirescope::parse_ieee80211_frame(authentication);
+    assert(parsed.status == Ieee80211ParseStatus::Ok);
+    assert(parsed.body_status == InterpretationStatus::FullyInterpreted);
+    assert(parsed.authentication_algorithm == 3U);
+    assert(parsed.authentication_transaction == 2U);
+    assert(parsed.management_status_code == 0U);
+
+    for (const auto subtype : std::array<std::uint8_t, 2>{10U, 12U}) {
+        auto group = make_management(subtype, 2U);
+        group[4U] = 0xffU;
+        group[24U] = 3U;
+        // A structurally present MMIE is not proof of a valid MIC. The clear
+        // reason code remains readable; this parser performs no verification.
+        group.insert(group.end(), {76U, 16U});
+        group.insert(group.end(), 16U, 0U);
+        parsed = wirescope::parse_ieee80211_frame(group);
+        assert(parsed.status == Ieee80211ParseStatus::Ok);
+        assert(!parsed.protected_frame);
+        assert(parsed.management_reason_code == 3U);
+        assert(parsed.body_status == InterpretationStatus::FullyInterpreted);
+    }
+}
+
+void test_unsupported_management_layouts_and_subtypes() {
+    for (const auto flags : std::array<std::uint8_t, 4>{0x80U, 0x01U, 0x02U, 0x03U}) {
+        auto bytes = make_management(8U, 12U, Bytes{0U, 1U, 'x'});
+        bytes[1U] = flags;
+        const auto frame = wirescope::parse_ieee80211_frame(bytes);
+        assert(frame.status == Ieee80211ParseStatus::Ok);
+        assert(frame.body_status == InterpretationStatus::Unsupported);
+        assert(frame.receiver && frame.transmitter);
+        assert_no_management_body(frame);
+        if ((flags & 0x03U) != 0U) assert(!frame.bssid);
+        if ((flags & 0x80U) != 0U) assert(!frame.header_complete);
+    }
+    for (const auto subtype : std::array<std::uint8_t, 6>{6U, 7U, 9U, 13U, 14U, 15U}) {
+        const auto frame = wirescope::parse_ieee80211_frame(make_management(subtype, 0U));
+        assert(frame.status == Ieee80211ParseStatus::Ok);
+        assert(frame.header_complete);
+        assert(frame.body_status == InterpretationStatus::Unsupported);
+        assert_no_management_body(frame);
+    }
+}
+
+void test_malformed_body_clears_all_derived_fields() {
+    for (const auto subtype : std::array<std::uint8_t, 3>{1U, 3U, 8U}) {
+        for (const auto& suffix : std::array<Bytes, 4>{
+                 Bytes{0U}, Bytes{0U, 5U, 'x'}, Bytes{0U, 0U}, Bytes{1U}}) {
+            Bytes ies{0U, 2U, 'o', 'k'};
+            ies.insert(ies.end(), suffix.begin(), suffix.end());
+            const std::size_t fixed_length = subtype == 8U ? 12U : 6U;
+            const auto frame = wirescope::parse_ieee80211_frame(
+                make_management(subtype, fixed_length, ies));
+            assert(frame.status == Ieee80211ParseStatus::MalformedInformationElement);
+            assert(frame.body_status == InterpretationStatus::Malformed);
+            assert(frame.header_complete);
+            assert(frame.bssid);
+            assert_no_management_body(frame);
+        }
+    }
+}
+
+void test_capture_body_unavailable() {
+    for (const bool protected_frame : {false, true}) {
+        auto bytes = make_management(8U, 12U, Bytes{0U, 1U, 'x'});
+        bytes[1U] = protected_frame ? 0x40U : 0U;
+        const auto frame = wirescope::parse_ieee80211_frame(
+            bytes, {.body_available = false});
+        assert(frame.status == Ieee80211ParseStatus::Ok);
+        assert(frame.header_complete);
+        assert(frame.protected_frame == protected_frame);
+        assert(frame.body_status == InterpretationStatus::Incomplete);
+        assert_no_management_body(frame);
+    }
+    const auto data = wirescope::parse_ieee80211_frame(
+        make_data(0x0188U, 26U), {.body_available = false});
+    assert(data.status == Ieee80211ParseStatus::Ok);
+    assert(data.header_complete && data.qos_tid == 0U);
+    assert(data.body_status == InterpretationStatus::Incomplete);
+
+    const auto short_header = wirescope::parse_ieee80211_frame(
+        Bytes(23U, 0U), {.body_available = false});
+    assert(short_header.status == Ieee80211ParseStatus::Truncated);
+    assert(!short_header.header_complete);
+    assert(short_header.body_status == InterpretationStatus::Incomplete);
+}
+
+void test_data_sequence_qos_and_padding() {
+    auto bytes = make_data(0x0188U, 26U);
+    bytes[22U] = 0xc0U;
+    bytes[23U] = 0xabU;
+    bytes[24U] = 0x0bU;
+    bytes.insert(bytes.end(), {0x7eU, 0x7eU, 0xaaU, 0xaaU, 0x03U});
+    const auto unpadded = wirescope::parse_ieee80211_frame(bytes);
+    assert(unpadded.status == Ieee80211ParseStatus::Ok);
+    assert(unpadded.sequence_number == 0xabcU);
+    assert(unpadded.fragment_number == 0U);
+    assert(unpadded.qos_tid == 11U);
+    assert(unpadded.header_length == 26U);
+    assert(unpadded.payload_offset == 26U);
+    assert(!unpadded.amsdu_present && !unpadded.mesh_control_present);
+
+    const auto padded = wirescope::parse_ieee80211_frame(bytes, {.data_padding = true});
+    assert(padded.status == Ieee80211ParseStatus::Ok);
+    assert(padded.header_complete);
+    assert(padded.header_length == 26U);
+    assert(padded.payload_offset == 28U);
+    assert(bytes[padded.payload_offset] == 0xaaU);
+    assert(padded.body_status == InterpretationStatus::FullyInterpreted);
+
+    for (const std::size_t size : {26U, 27U}) {
+        bytes.resize(size);
+        const auto short_pad = wirescope::parse_ieee80211_frame(
+            bytes, {.data_padding = true});
+        assert(short_pad.status == Ieee80211ParseStatus::Truncated);
+        assert(short_pad.header_complete);
+        assert(short_pad.header_length == 26U);
+        assert(short_pad.body_status == InterpretationStatus::Incomplete);
+    }
+    bytes.resize(28U);
+    assert(wirescope::parse_ieee80211_frame(bytes, {.data_padding = true}).status ==
+           Ieee80211ParseStatus::Ok);
+
+    const auto aligned = wirescope::parse_ieee80211_frame(
+        make_data(0x0388U, 32U), {.data_padding = true});
+    assert(aligned.header_length == 32U && aligned.payload_offset == 32U);
+    assert(aligned.header_complete && aligned.address4);
+    const auto four_address = wirescope::parse_ieee80211_frame(
+        make_data(0x0308U, 32U), {.data_padding = true});
+    assert(four_address.header_length == 30U && four_address.payload_offset == 32U);
+}
+
+void test_data_body_interpretation_gates() {
+    for (std::uint8_t subtype = 0U; subtype < 16U; ++subtype) {
+        const auto control = static_cast<std::uint16_t>(
+            (static_cast<unsigned int>(subtype) << 4U) | 0x0008U);
+        const auto frame = wirescope::parse_ieee80211_frame(
+            make_data(control, (subtype & 0x08U) != 0U ? 26U : 24U));
+        assert(frame.status == Ieee80211ParseStatus::Ok && frame.header_complete);
+        assert(frame.body_status == ((subtype == 0U || subtype == 8U)
+            ? InterpretationStatus::FullyInterpreted : InterpretationStatus::Unsupported));
+    }
+    for (const auto qos : std::array<std::uint16_t, 3>{0x0087U, 0x0107U, 0x0187U}) {
+        auto bytes = make_data(0x0188U, 26U);
+        bytes[24U] = static_cast<std::uint8_t>(qos & 0xffU);
+        bytes[25U] = static_cast<std::uint8_t>(qos >> 8U);
+        const auto frame = wirescope::parse_ieee80211_frame(bytes);
+        assert(frame.status == Ieee80211ParseStatus::Ok && frame.header_complete);
+        assert(frame.qos_tid == 7U);
+        assert(frame.amsdu_present == ((qos & 0x0080U) != 0U));
+        assert(frame.mesh_control_present == ((qos & 0x0100U) != 0U));
+        assert(frame.body_status == InterpretationStatus::Unsupported);
+        assert(frame.bssid && frame.transmitter && frame.receiver);
+    }
+    const auto ht = wirescope::parse_ieee80211_frame(make_data(0x8188U, 30U));
+    assert(ht.status == Ieee80211ParseStatus::Ok && ht.header_complete);
+    assert(ht.header_length == 30U && ht.payload_offset == 30U);
+    assert(ht.body_status == InterpretationStatus::Unsupported);
+    const auto short_ht = wirescope::parse_ieee80211_frame(make_data(0x8188U, 29U));
+    assert(short_ht.status == Ieee80211ParseStatus::Truncated);
+    assert(!short_ht.header_complete);
+    assert(short_ht.qos_tid == 0U);
+
+    const auto protected_data = wirescope::parse_ieee80211_frame(make_data(0x4108U, 24U));
+    assert(protected_data.status == Ieee80211ParseStatus::Ok);
+    assert(protected_data.header_complete && protected_data.bssid);
+    assert(protected_data.body_status == InterpretationStatus::Protected);
+
+    for (const bool more_fragments : {false, true}) {
+        auto bytes = make_data(more_fragments ? 0x0508U : 0x0108U, 24U);
+        bytes[22U] = more_fragments ? 0U : 1U;
+        const auto fragment = wirescope::parse_ieee80211_frame(bytes);
+        assert(fragment.status == Ieee80211ParseStatus::Ok);
+        assert(fragment.header_complete);
+        assert(fragment.body_status == InterpretationStatus::FragmentPending);
+    }
+}
+
+void test_structural_body_statuses() {
+    const auto incomplete = wirescope::parse_ieee80211_frame(Bytes{0U});
+    assert(incomplete.body_status == InterpretationStatus::Incomplete);
+    assert(!incomplete.header_complete && !incomplete.body_reason.empty());
+    const auto invalid = wirescope::parse_ieee80211_frame(Bytes{1U, 0U});
+    assert(invalid.status == Ieee80211ParseStatus::InvalidFrame);
+    assert(invalid.body_status == InterpretationStatus::Malformed);
+    const auto extension = wirescope::parse_ieee80211_frame(Bytes{0x0cU, 0U});
+    assert(extension.body_status == InterpretationStatus::Unsupported);
+    assert(!extension.header_complete);
+    const auto fixed = wirescope::parse_ieee80211_frame(make_management(11U, 5U));
+    assert(fixed.status == Ieee80211ParseStatus::Truncated);
+    assert(fixed.header_complete && fixed.body_status == InterpretationStatus::Incomplete);
+    assert_no_management_body(fixed);
+}
+
+void test_header_prefix_boundaries() {
+    const std::array<Bytes, 4> frames{
+        make_management(12U, 0U), make_data(0x4108U, 24U),
+        make_data(0x4388U, 32U), make_data(0xc388U, 36U)};
+    for (auto bytes : frames) {
+        if (bytes[0U] == 0xc0U) bytes[1U] = 0x40U;
+        for (std::size_t length = 0U; length < bytes.size(); ++length) {
+            const auto frame = wirescope::parse_ieee80211_frame(
+                std::span<const std::uint8_t>(bytes).first(length));
+            assert(frame.status == Ieee80211ParseStatus::Truncated);
+            assert(!frame.header_complete);
+            assert(frame.body_status == InterpretationStatus::Incomplete);
+            assert_no_management_body(frame);
+        }
+        const auto frame = wirescope::parse_ieee80211_frame(bytes);
+        assert(frame.status == Ieee80211ParseStatus::Ok);
+        assert(frame.header_complete);
+        assert(frame.body_status == InterpretationStatus::Protected);
+        assert_no_management_body(frame);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -229,5 +499,15 @@ int main() {
     test_data_address_roles_and_header_lengths();
     test_control_frame_classification_and_roles();
     test_flags_and_invalid_or_truncated_frames();
+    test_protected_management_is_opaque();
+    test_fragmented_management_is_not_a_complete_body();
+    test_plain_management_and_group_integrity_body_remain_readable();
+    test_unsupported_management_layouts_and_subtypes();
+    test_malformed_body_clears_all_derived_fields();
+    test_capture_body_unavailable();
+    test_data_sequence_qos_and_padding();
+    test_data_body_interpretation_gates();
+    test_structural_body_statuses();
+    test_header_prefix_boundaries();
     std::cout << "IEEE 802.11 parser tests passed.\n";
 }

@@ -26,6 +26,7 @@ private:
     QTableWidget* wireless_bssid_table_{};
     QTableWidget* wireless_relationship_table_{};
     QTableWidget* wireless_pair_table_{};
+    QTableWidget* wireless_reassembly_table_{};
     QLabel* wireless_status_label_{};
     QLabel* history_status_label_{};
     QTabWidget* detail_tabs_{};

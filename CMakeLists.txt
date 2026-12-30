@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(WIRESCOPE_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(WIRESCOPE_BUILD_TESTS "Build unit and smoke tests" ON)
 option(WIRESCOPE_BUILD_GUI "Build the Qt 6 desktop application when Qt is available" ON)
+option(WIRESCOPE_BUILD_BENCHMARKS "Build opt-in offline synthetic benchmarks" OFF)
 
 function(wirescope_target target)
   target_compile_options(${target} PRIVATE
@@ -24,6 +25,7 @@ add_library(wirescope_decoder
   src/decoder.cpp
   src/ieee80211_parser.cpp
   src/radiotap_parser.cpp
+  src/wireless_reassembler.cpp
 )
 add_library(WireScope::Decoder ALIAS wirescope_decoder)
 target_include_directories(wirescope_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -57,6 +59,13 @@ target_link_libraries(wirescope_analysis PUBLIC
   WireScope::Decoder WireScope::TCP WireScope::Protocols WireScope::CaptureIO
 )
 wirescope_target(wirescope_analysis)
+
+if(WIRESCOPE_BUILD_BENCHMARKS)
+  add_executable(wireless_integrity_benchmark tools/wireless_integrity_benchmark.cpp)
+  target_link_libraries(wireless_integrity_benchmark PRIVATE WireScope::Analysis)
+  target_compile_definitions(wireless_integrity_benchmark PRIVATE WIRESCOPE_INTEGRITY_BENCHMARK=1)
+  wirescope_target(wireless_integrity_benchmark)
+endif()
 
 # Existing CLI remains available independently of Qt
 add_executable(wirescope src/main.cpp)
@@ -104,6 +113,13 @@ endif()
 
 if(WIRESCOPE_BUILD_TESTS)
   enable_testing()
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME cli_wireless_integrity_tests
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_wireless_integrity_tests.py
+              $<TARGET_FILE:wirescope> ${CMAKE_CURRENT_SOURCE_DIR}/fixtures)
+    set_tests_properties(cli_wireless_integrity_tests PROPERTIES TIMEOUT 30)
+  endif()
   foreach(test_name IN ITEMS decoder tcp http dns tls)
     add_executable(${test_name}_tests tests/${test_name}_tests.cpp)
     if(test_name STREQUAL "decoder")
@@ -144,6 +160,17 @@ if(WIRESCOPE_BUILD_TESTS)
   wirescope_target(ieee80211_tests)
   target_compile_options(ieee80211_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
   add_test(NAME ieee80211_tests COMMAND ieee80211_tests)
+
+  foreach(test_name IN ITEMS wireless_reassembler wireless_integrity)
+    add_executable(${test_name}_tests tests/${test_name}_tests.cpp)
+    target_link_libraries(${test_name}_tests PRIVATE WireScope::Analysis)
+    target_compile_definitions(${test_name}_tests PRIVATE
+      WIRESCOPE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+    wirescope_target(${test_name}_tests)
+    target_compile_options(${test_name}_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    add_test(NAME ${test_name}_tests COMMAND ${test_name}_tests)
+    set_tests_properties(${test_name}_tests PROPERTIES TIMEOUT 30)
+  endforeach()
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(live_capture_tests tests/live_capture_tests.cpp)
