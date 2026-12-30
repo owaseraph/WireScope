@@ -5,8 +5,10 @@
 #include "wirescope/tcp_reassembler.hpp"
 #include "wirescope/tcp_tracker.hpp"
 #include "wirescope/tls_parser.hpp"
+#include "wirescope/wireless_reassembler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <csignal>
 #include <cstdint>
@@ -107,10 +109,10 @@ bool parse_duration(std::string s,std::uint64_t& us){std::uint64_t mult=1000000;
  void usage(const char* exe){std::cout<<"WireScope — C++20 packet analyzer\n\nUsage: "<<exe<<" [options] <capture.pcap>\n\nOptions:\n  -r, --read FILE          Read classic PCAP file\n  -i, --interface NAME    Live capture on Linux interface\n      --list-interfaces   List network interfaces\n      --filter EXPR       Filter: tcp, udp, ip, ip6, icmp6, port N,\n                          src/dst port N, host IP; combine with 'and'\n      --idle-timeout TIME TCP idle timeout (ms, s, m, h; default 300s)\n      --history-packets N Retain at most N packet summaries (default 100000)\n      --promiscuous       Enable promiscuous mode for live capture\n      --no-promiscuous    Disable promiscuous mode (default)\n      --export-json FILE  Write report with explicit history completeness\n      --export-csv FILE   Write retained packet summaries as CSV\n      --quiet             Suppress per-packet console output\n  -h, --help              Show this help\n\nExamples:\n  "<<exe<<" tcp-test.pcap\n  "<<exe<<" --filter 'tcp and port 8080' tcp-test.pcap\n  "<<exe<<" -i lo --filter 'udp port 53'\n  "<<exe<<" capture.pcap --history-packets 50000 --export-json report.json\n";}
 bool parse_args(int argc,char**argv,Options&o,std::string&err){for(int i=1;i<argc;++i){std::string a=argv[i];auto value=[&](std::string&dst){if(i+1>=argc){err="missing value after "+a;return false;}dst=argv[++i];return true;};if(a=="-h"||a=="--help")o.help=true;else if(a=="--list-interfaces")o.list_interfaces=true;else if(a=="--promiscuous")o.promiscuous=true;else if(a=="--no-promiscuous")o.promiscuous=false;else if(a=="--quiet")o.quiet=true;else if(a=="-r"||a=="--read"){if(!value(o.input))return false;}else if(a=="-i"||a=="--interface"){if(!value(o.interface_name))return false;}else if(a=="--filter"){if(!value(o.filter))return false;}else if(a=="--export-json"){if(!value(o.json_path))return false;}else if(a=="--export-csv"){if(!value(o.csv_path))return false;}else if(a=="--history-packets"){std::string text;if(!value(text))return false;std::uint64_t count{};auto [end,ec]=std::from_chars(text.data(),text.data()+text.size(),count);if(ec!=std::errc{}||end!=text.data()+text.size()||count>std::numeric_limits<std::size_t>::max()){err="invalid packet history limit";return false;}o.max_history_packets=static_cast<std::size_t>(count);}else if(a=="--idle-timeout"){if(!value(o.timeout_label))return false;if(!parse_duration(o.timeout_label,o.timeout_us)){err="invalid idle timeout";return false;}}else if(!a.empty()&&a[0]=='-'){err="unknown option: "+a;return false;}else if(o.input.empty())o.input=a;else{err="more than one input capture was specified";return false;}}if(o.input.empty()&&o.interface_name.empty()&&!o.list_interfaces&&!o.help){err="specify a capture file or --interface";return false;}if(!o.input.empty()&&!o.interface_name.empty()){err="choose offline file or live capture, not both";return false;}return true;}
 
-struct PacketRow {std::uint64_t number{},timestamp{};std::size_t caplen{};std::uint32_t wirelen{};std::string src,dst,network_source,network_destination,protocol,error,info;std::uint16_t sport{},dport{},ether_type{};std::optional<std::uint8_t> network_version;wirescope::LinkType link_type;std::optional<wirescope::WirelessPacketInfo> wireless;};
+struct PacketRow {std::uint64_t number{},timestamp{};std::size_t caplen{};std::uint32_t wirelen{};std::string src,dst,network_source,network_destination,protocol,error,info;std::uint16_t sport{},dport{},ether_type{};std::optional<std::uint8_t> network_version;wirescope::LinkType link_type;std::optional<wirescope::WirelessPacketInfo> wireless;std::optional<wirescope::WirelessFragmentObservation> wireless_fragment;};
 struct DnsRow {wirescope::Endpoint src,dst;wirescope::DnsMessage message;};
 struct StreamAnalysis {std::size_t index{};wirescope::Endpoint src,dst;std::vector<wirescope::HttpMessage> http;std::optional<wirescope::TlsClientHello> tls;};
- struct Context {wirescope::TcpConnectionTracker tracker;wirescope::TcpStreamReassembler reassembler;wirescope::CaptureStatistics capture_statistics;std::deque<PacketRow> packets;std::deque<DnsRow> dns;std::deque<std::size_t> dns_estimated_bytes;std::uint64_t count{},wire_bytes{},packet_history_evicted{},packet_history_omitted{},dns_evicted{},latest_timestamp{},timeout_us{300000000};std::size_t dns_retained_bytes{};bool has_timestamp{},live_capture{};std::size_t max_history_packets{100'000U};PacketFilter filter;bool quiet{};};
+ struct Context {wirescope::TcpConnectionTracker tracker;wirescope::TcpStreamReassembler reassembler;wirescope::WirelessReassembler wireless_reassembler;wirescope::CaptureStatistics capture_statistics;std::deque<PacketRow> packets;std::deque<DnsRow> dns;std::deque<std::size_t> dns_estimated_bytes;std::uint64_t count{},wire_bytes{},packet_history_evicted{},packet_history_omitted{},dns_evicted{},latest_timestamp{},timeout_us{300000000};std::size_t dns_retained_bytes{};bool has_timestamp{},live_capture{};std::size_t max_history_packets{100'000U};PacketFilter filter;bool quiet{};};
  constexpr std::size_t max_cli_dns_observations=10'000U;
  constexpr std::size_t max_cli_dns_bytes=16U*1024U*1024U;
  std::size_t estimate_dns_bytes(const wirescope::DnsMessage& message) {
@@ -157,6 +159,9 @@ std::optional<PayloadView> transport_payload(const wirescope::PacketSummary&p,st
   bool process(Context&c,const wirescope::CapturedPacket& raw){const auto frame=std::span<const std::uint8_t>(raw.bytes);auto summary=wirescope::decode_packet(raw.link_type,frame,raw.wire_length);if(!c.filter.matches(summary,raw))return true;++c.count;c.latest_timestamp=c.has_timestamp?std::max(c.latest_timestamp,raw.timestamp_us):raw.timestamp_us;c.has_timestamp=true;c.tracker.observe(summary,raw.timestamp_us);static_cast<void>(c.reassembler.expire_idle(raw.timestamp_us,c.timeout_us));PacketRow row;row.number=c.count;row.timestamp=raw.timestamp_us;row.caplen=frame.size();row.wirelen=raw.wire_length;row.protocol=protocol_of(summary);row.error=summary.parse_error;row.info=wirescope::packet_info_string(summary);row.link_type=raw.link_type;row.wireless=summary.wireless;row.ether_type=summary.ether_type;auto setip=[&](const std::string&s,const std::string&d,std::uint8_t version){row.src=s;row.dst=d;row.network_source=s;row.network_destination=d;row.network_version=version;};if(summary.ipv4)setip(summary.ipv4->source_address,summary.ipv4->destination_address,4U);if(summary.ipv6)setip(summary.ipv6->source_address,summary.ipv6->destination_address,6U);if(summary.wireless&&summary.wireless->ieee80211){const auto& wireless_frame=*summary.wireless->ieee80211;if(wireless_frame.transmitter)row.src=wirescope::format_mac(*wireless_frame.transmitter);if(wireless_frame.receiver)row.dst=wirescope::format_mac(*wireless_frame.receiver);}
  if(auto tcp=transport_payload(summary,frame,true)){const auto* t=summary.ipv4&&summary.ipv4->transport?std::get_if<wirescope::TcpInfo>(&*summary.ipv4->transport):nullptr; if(!t&&summary.ipv6&&summary.ipv6->transport)t=std::get_if<wirescope::TcpInfo>(&*summary.ipv6->transport);if(t){row.sport=t->source_port;row.dport=t->destination_port;c.reassembler.observe(tcp->src,tcp->dst,*t,tcp->data,raw.timestamp_us);}}
    if(auto udp=transport_payload(summary,frame,false)){const auto* u=summary.ipv4&&summary.ipv4->transport?std::get_if<wirescope::UdpInfo>(&*summary.ipv4->transport):nullptr;if(!u&&summary.ipv6&&summary.ipv6->transport)u=std::get_if<wirescope::UdpInfo>(&*summary.ipv6->transport);if(u){row.sport=u->source_port;row.dport=u->destination_port;if((u->source_port==53||u->destination_port==53||u->source_port==5353||u->destination_port==5353)&&!udp->data.empty()){auto result=wirescope::parse_dns(udp->data);if(result){const std::size_t estimate=estimate_dns_bytes(*result.message);c.dns.push_back({udp->src,udp->dst,*result.message});c.dns_estimated_bytes.push_back(estimate);c.dns_retained_bytes=estimate>std::numeric_limits<std::size_t>::max()-c.dns_retained_bytes?std::numeric_limits<std::size_t>::max():c.dns_retained_bytes+estimate;while(c.dns.size()>max_cli_dns_observations||c.dns_retained_bytes>max_cli_dns_bytes){c.dns.pop_front();c.dns_retained_bytes-=std::min(c.dns_retained_bytes,c.dns_estimated_bytes.front());c.dns_estimated_bytes.pop_front();if(c.dns_evicted!=UINT64_MAX)++c.dns_evicted;}}}}}
+  // Only accepted original packets participate. Derived MSDUs are inspectable
+  // results, never additional captures or inputs to TCP/DNS accounting.
+  row.wireless_fragment=c.wireless_reassembler.observe(c.count,raw,summary);
   c.wire_bytes=raw.wire_length>UINT64_MAX-c.wire_bytes?UINT64_MAX:c.wire_bytes+raw.wire_length;if(c.max_history_packets>0U){c.packets.push_back(row);if(c.packets.size()>c.max_history_packets){c.packets.pop_front();++c.packet_history_evicted;}}else if(c.packet_history_omitted!=UINT64_MAX)++c.packet_history_omitted;if(!c.quiet)print_packet(row,summary);return true;}
 std::string json_escape(std::string_view s){std::string r="\"";for(char ch:s){const auto c=static_cast<unsigned char>(ch);switch(c){case '"':r+="\\\"";break;case '\\':r+="\\\\";break;case '\n':r+="\\n";break;case '\r':r+="\\r";break;case '\t':r+="\\t";break;default:if(c<0x20)r+=' ';else r+=static_cast<char>(c);}}r+='"';return r;}
 std::string csv_escape(std::string_view s){std::string r="\"";for(char c:s){if(c=='"')r+="\"\"";else r+=c;}r+='"';return r;}
@@ -165,6 +170,124 @@ std::string wireless_encapsulation_name(wirescope::WirelessEncapsulation encapsu
 std::string ieee_status_name(wirescope::Ieee80211ParseStatus status){switch(status){case wirescope::Ieee80211ParseStatus::Ok:return "ok";case wirescope::Ieee80211ParseStatus::Truncated:return "truncated";case wirescope::Ieee80211ParseStatus::InvalidFrame:return "invalid_frame";case wirescope::Ieee80211ParseStatus::MalformedInformationElement:return "malformed_information_element";case wirescope::Ieee80211ParseStatus::UnsupportedFrame:return "unsupported_frame";}return "unknown";}
 std::string radiotap_status_name(wirescope::RadiotapParseStatus status){switch(status){case wirescope::RadiotapParseStatus::Ok:return "ok";case wirescope::RadiotapParseStatus::Truncated:return "truncated";case wirescope::RadiotapParseStatus::InvalidHeader:return "invalid_header";case wirescope::RadiotapParseStatus::UnsupportedField:return "unsupported_field";}return "unknown";}
 void write_optional_mac(std::ostream& output,const std::optional<wirescope::MacAddress>& address){if(address)output<<json_escape(wirescope::format_mac(*address));else output<<"null";}
+template <typename T>
+void write_optional_number(std::ostream& output, const std::optional<T>& value) {
+    if (value) output << +*value;
+    else output << "null";
+}
+
+void print_wireless_report(const Context& context) {
+    const auto& counters = context.wireless_reassembler.counters();
+    std::cout << "Wireless MSDU reassembly (derived results; not additional captured packets): "
+              << counters.completed << " completed, " << counters.incomplete << " incomplete, "
+              << counters.ambiguous << " ambiguous, " << counters.resource_rejected
+              << " resource-rejected, " << counters.duplicates << " duplicate fragments; "
+              << context.wireless_reassembler.results().size() << " results retained, "
+              << counters.results_evicted << " results evicted; "
+              << context.wireless_reassembler.buffered_bytes() << " buffered bytes, "
+              << context.wireless_reassembler.buffered_fragments() << " buffered fragments.\n";
+}
+
+void write_derived_summary(std::ostream& output, const wirescope::PacketSummary& decoded) {
+    output << "{\"protocol\":" << json_escape(wirescope::packet_protocol_name(decoded))
+           << ",\"info\":" << json_escape(wirescope::packet_info_string(decoded))
+           << ",\"parse_error\":" << json_escape(decoded.parse_error)
+           << ",\"network_version\":";
+    const wirescope::TransportInfo* transport = nullptr;
+    std::optional<std::uint8_t> protocol;
+    std::string source;
+    std::string destination;
+    if (decoded.ipv4) {
+        output << 4;
+        source = decoded.ipv4->source_address;
+        destination = decoded.ipv4->destination_address;
+        protocol = decoded.ipv4->protocol;
+        if (decoded.ipv4->transport) transport = &*decoded.ipv4->transport;
+    } else if (decoded.ipv6) {
+        output << 6;
+        source = decoded.ipv6->source_address;
+        destination = decoded.ipv6->destination_address;
+        protocol = decoded.ipv6->upper_layer_protocol;
+        if (decoded.ipv6->transport) transport = &*decoded.ipv6->transport;
+    } else {
+        output << "null";
+    }
+    output << ",\"source\":" << (source.empty() ? "null" : json_escape(source))
+           << ",\"destination\":" << (destination.empty() ? "null" : json_escape(destination))
+           << ",\"ip_protocol\":";
+    write_optional_number(output, protocol);
+    std::optional<std::uint16_t> source_port;
+    std::optional<std::uint16_t> destination_port;
+    if (transport != nullptr) {
+        std::visit([&](const auto& info) {
+            source_port = info.source_port;
+            destination_port = info.destination_port;
+        }, *transport);
+    }
+    output << ",\"source_port\":";
+    write_optional_number(output, source_port);
+    output << ",\"destination_port\":";
+    write_optional_number(output, destination_port);
+    output << '}';
+}
+
+void write_wireless_reassembly(std::ostream& output, const wirescope::WirelessReassembler& reassembler) {
+    const auto& counters = reassembler.counters();
+    output << "{\"scope\":\"accepted_original_packets\",\"transport_analysis_included\":false"
+           << ",\"summary\":{\"completed\":" << counters.completed
+           << ",\"incomplete\":" << counters.incomplete
+           << ",\"ambiguous\":" << counters.ambiguous
+           << ",\"resource_rejected\":" << counters.resource_rejected
+           << ",\"duplicates\":" << counters.duplicates
+           << ",\"results_evicted\":" << counters.results_evicted
+           << ",\"results_retained\":" << reassembler.results().size()
+           << ",\"result_history_complete\":" << (counters.results_evicted == 0U ? "true" : "false")
+           << ",\"session_count\":" << reassembler.session_count()
+           << ",\"buffered_bytes\":" << reassembler.buffered_bytes()
+           << ",\"buffered_fragments\":" << reassembler.buffered_fragments()
+           << "},\"results\":[";
+    bool first = true;
+    for (const auto& result : reassembler.results()) {
+        if (!first) output << ',';
+        first = false;
+        output << "{\"kind\":\"derived_msdu\",\"id\":" << result.id
+               << ",\"status\":" << json_escape(wirescope::interpretation_status_name(result.status))
+               << ",\"reason\":" << json_escape(result.reason)
+               << ",\"first_timestamp_us\":" << result.first_timestamp_us
+               << ",\"last_timestamp_us\":" << result.last_timestamp_us
+               << ",\"transmitter\":" << json_escape(wirescope::format_mac(result.transmitter))
+               << ",\"receiver\":" << json_escape(wirescope::format_mac(result.receiver))
+               << ",\"sequence_number\":" << result.sequence_number
+               << ",\"qos_tid\":";
+        write_optional_number(output, result.qos_tid);
+        output << ",\"packet_numbers\":[";
+        for (std::size_t index = 0U; index < result.packet_numbers.size(); ++index) {
+            if (index != 0U) output << ',';
+            output << result.packet_numbers[index];
+        }
+        output << "],\"fragment_numbers\":[";
+        for (std::size_t index = 0U; index < result.fragment_numbers.size(); ++index) {
+            if (index != 0U) output << ',';
+            output << static_cast<unsigned int>(result.fragment_numbers[index]);
+        }
+        output << "],\"trigger_packet_number\":";
+        write_optional_number(output, result.trigger_packet_number);
+        output << ",\"trigger_fragment_number\":";
+        write_optional_number(output, result.trigger_fragment_number);
+        output << ",\"missing_fragments\":[";
+        for (std::size_t index = 0U; index < result.missing_fragments.size(); ++index) {
+            if (index != 0U) output << ',';
+            output << static_cast<unsigned int>(result.missing_fragments[index]);
+        }
+        output << "],\"payload_hex\":" << json_escape(hex_bytes(result.payload))
+               << ",\"decoded\":";
+        if (result.decoded) write_derived_summary(output, *result.decoded);
+        else output << "null";
+        output << '}';
+    }
+    output << "]}";
+}
+
 void print_records(const std::string& section,const std::vector<wirescope::DnsRecord>&rs){if(rs.empty())return;std::cout<<"  "<<section<<":\n";for(const auto&r:rs)std::cout<<"    "<<r.name<<"  "<<wirescope::dns_type_name(r.type)<<"  ttl="<<r.ttl<<"  "<<r.value<<'\n';}
 std::vector<StreamAnalysis> analyze_streams(const Context& c){std::vector<StreamAnalysis> out;const auto& ss=c.reassembler.streams();for(std::size_t i=0;i<ss.size();++i){const auto&s=ss[i];StreamAnalysis a;a.index=i+1;a.src=s.source;a.dst=s.destination;a.http=wirescope::parse_http_stream(s.payload);a.tls=wirescope::parse_tls_client_hello(s.payload);if(!a.http.empty()||a.tls)out.push_back(std::move(a));}return out;}
 void print_report(const Context& c,const std::vector<StreamAnalysis>& analysis){
@@ -250,7 +373,24 @@ void export_json(const std::string& path, const Context& c,
             f << "null";
         } else {
             const auto& wireless = *p.wireless;
-            f << "{\"encapsulation\":" << json_escape(wireless_encapsulation_name(wireless.encapsulation));
+            f << "{\"encapsulation\":" << json_escape(wireless_encapsulation_name(wireless.encapsulation))
+              << ",\"interpretation\":" << json_escape(wirescope::interpretation_status_name(wireless.interpretation))
+              << ",\"interpretation_reason\":" << json_escape(wireless.interpretation_reason)
+              << ",\"data_padding\":" << (wireless.data_padding ? "true" : "false")
+              << ",\"frame_offset\":";
+            if (wireless.ieee80211) f << wireless.frame_offset; else f << "null";
+            f << ",\"body_offset\":";
+            write_optional_number(f, wireless.body_offset);
+            f << ",\"body_end\":";
+            if (wireless.ieee80211) f << wireless.body_end; else f << "null";
+            f << ",\"body_complete\":" << (wireless.body_complete ? "true" : "false")
+              << ",\"evidence_eligible\":" << (wireless.evidence_eligible ? "true" : "false")
+              << ",\"network_payload_offset\":";
+            write_optional_number(f, wireless.network_payload_offset);
+            f << ",\"fcs_presence\":" << json_escape(wirescope::fcs_presence_name(wireless.fcs_presence))
+              << ",\"fcs_validation\":" << json_escape(wirescope::fcs_validation_name(wireless.fcs_validation))
+              << ",\"fcs_source\":" << json_escape(wireless.fcs_source)
+              << ",\"captured_fcs_bytes\":" << wireless.captured_fcs_bytes;
             if (wireless.radiotap) {
                 f << ",\"radiotap\":{\"status\":"
                   << json_escape(radiotap_status_name(wireless.radiotap->status))
@@ -262,7 +402,32 @@ void export_json(const std::string& path, const Context& c,
                 f << ",\"ieee80211\":{\"status\":" << json_escape(ieee_status_name(frame.status))
                   << ",\"type\":" << static_cast<unsigned int>(frame.type)
                   << ",\"subtype\":" << static_cast<unsigned int>(frame.subtype)
-                  << ",\"header_length\":" << frame.header_length << ",\"receiver\":";
+                  << ",\"header_length\":" << frame.header_length
+                  << ",\"header_complete\":" << (frame.header_complete ? "true" : "false")
+                  << ",\"payload_offset\":";
+                if (frame.header_complete) f << frame.payload_offset; else f << "null";
+                f << ",\"body_status\":" << json_escape(wirescope::interpretation_status_name(frame.body_status))
+                  << ",\"body_reason\":" << json_escape(frame.body_reason)
+                  << ",\"protected_frame\":" << (frame.protected_frame ? "true" : "false")
+                  << ",\"more_fragments\":" << (frame.more_fragments ? "true" : "false")
+                  << ",\"retry\":" << (frame.retry ? "true" : "false")
+                  << ",\"amsdu_present\":" << (frame.amsdu_present ? "true" : "false")
+                  << ",\"mesh_control_present\":" << (frame.mesh_control_present ? "true" : "false")
+                  << ",\"sequence_number\":";
+                write_optional_number(f, frame.sequence_number);
+                f << ",\"fragment_number\":";
+                write_optional_number(f, frame.fragment_number);
+                f << ",\"qos_tid\":";
+                write_optional_number(f, frame.qos_tid);
+                f << ",\"management_status_code\":";
+                write_optional_number(f, frame.management_status_code);
+                f << ",\"management_reason_code\":";
+                write_optional_number(f, frame.management_reason_code);
+                f << ",\"authentication_algorithm\":";
+                write_optional_number(f, frame.authentication_algorithm);
+                f << ",\"authentication_transaction\":";
+                write_optional_number(f, frame.authentication_transaction);
+                f << ",\"receiver\":";
                 write_optional_mac(f, frame.receiver);
                 f << ",\"transmitter\":"; write_optional_mac(f, frame.transmitter);
                 f << ",\"bssid\":"; write_optional_mac(f, frame.bssid);
@@ -276,6 +441,14 @@ void export_json(const std::string& path, const Context& c,
             if (wireless.signal_dbm) f << static_cast<int>(*wireless.signal_dbm); else f << "null";
             f << '}';
         }
+        // This records the outcome at original-packet ingestion. Final outcomes
+        // live in wireless_reassembly.results and can outlive packet history.
+        f << ",\"wireless_fragment\":";
+        if (p.wireless_fragment) {
+            f << "{\"reassembly_id\":" << p.wireless_fragment->reassembly_id
+              << ",\"status\":" << json_escape(wirescope::interpretation_status_name(p.wireless_fragment->status))
+              << ",\"reason\":" << json_escape(p.wireless_fragment->reason) << '}';
+        } else f << "null";
         f << '}' << (i + 1 < c.packets.size() ? "," : "") << '\n';
     }
 
@@ -377,12 +550,81 @@ void export_json(const std::string& path, const Context& c,
         }
         f << '}' << (i + 1 < analysis.size() ? "," : "") << '\n';
     }
-    f << "  ]\n}\n";
+    f << "  ],\n  \"wireless_reassembly\": ";
+    write_wireless_reassembly(f, c.wireless_reassembler);
+    f << "\n}\n";
 }
+constexpr std::array<const char*, 33U> wireless_integrity_csv_columns{
+    "wireless_interpretation", "wireless_interpretation_reason", "ieee80211_header_complete",
+    "ieee80211_body_status", "ieee80211_body_reason", "sequence_number", "fragment_number",
+    "more_fragments", "retry", "protected_frame", "qos_tid", "amsdu_present",
+    "mesh_control_present", "data_padding", "wireless_frame_offset", "wireless_body_offset",
+    "wireless_body_end", "wireless_body_complete", "wireless_evidence_eligible", "fcs_presence",
+    "fcs_validation", "fcs_source", "captured_fcs_bytes", "management_status_code",
+    "management_reason_code", "authentication_algorithm", "authentication_transaction",
+    "wireless_reassembly_id", "wireless_fragment_status", "wireless_fragment_reason",
+    "ieee80211_payload_offset", "ssid_present", "network_payload_offset"
+};
+
+std::array<std::string, wireless_integrity_csv_columns.size()>
+wireless_integrity_csv_fields(const PacketRow& packet) {
+    std::array<std::string, wireless_integrity_csv_columns.size()> fields;
+    const auto boolean = [](bool value) { return value ? "true" : "false"; };
+    const auto number = [](const auto& value) {
+        return value ? std::to_string(*value) : std::string{};
+    };
+    if (packet.wireless) {
+        const auto& wireless = *packet.wireless;
+        fields[0U] = wirescope::interpretation_status_name(wireless.interpretation);
+        fields[1U] = wireless.interpretation_reason;
+        fields[13U] = boolean(wireless.data_padding);
+        if (wireless.ieee80211) {
+            fields[14U] = std::to_string(wireless.frame_offset);
+            fields[16U] = std::to_string(wireless.body_end);
+        }
+        fields[15U] = number(wireless.body_offset);
+        fields[17U] = boolean(wireless.body_complete);
+        fields[18U] = boolean(wireless.evidence_eligible);
+        fields[19U] = wirescope::fcs_presence_name(wireless.fcs_presence);
+        fields[20U] = wirescope::fcs_validation_name(wireless.fcs_validation);
+        fields[21U] = wireless.fcs_source;
+        fields[22U] = std::to_string(wireless.captured_fcs_bytes);
+        fields[32U] = number(wireless.network_payload_offset);
+        if (wireless.ieee80211) {
+            const auto& frame = *wireless.ieee80211;
+            fields[2U] = boolean(frame.header_complete);
+            fields[3U] = wirescope::interpretation_status_name(frame.body_status);
+            fields[4U] = frame.body_reason;
+            fields[5U] = number(frame.sequence_number);
+            fields[6U] = number(frame.fragment_number);
+            fields[7U] = boolean(frame.more_fragments);
+            fields[8U] = boolean(frame.retry);
+            fields[9U] = boolean(frame.protected_frame);
+            fields[10U] = number(frame.qos_tid);
+            fields[11U] = boolean(frame.amsdu_present);
+            fields[12U] = boolean(frame.mesh_control_present);
+            fields[23U] = number(frame.management_status_code);
+            fields[24U] = number(frame.management_reason_code);
+            fields[25U] = number(frame.authentication_algorithm);
+            fields[26U] = number(frame.authentication_transaction);
+            if (frame.header_complete) fields[30U] = std::to_string(frame.payload_offset);
+            fields[31U] = boolean(frame.ssid.has_value());
+        }
+    }
+    if (packet.wireless_fragment) {
+        fields[27U] = std::to_string(packet.wireless_fragment->reassembly_id);
+        fields[28U] = wirescope::interpretation_status_name(packet.wireless_fragment->status);
+        fields[29U] = packet.wireless_fragment->reason;
+    }
+    return fields;
+}
+
 void export_csv(const std::string& path, const Context& context) {
     std::ofstream output(path);
     if (!output) throw std::runtime_error("cannot write CSV report: " + path);
-    output << "number,timestamp_us,captured_length,wire_length,source,destination,protocol,info,source_port,destination_port,parse_error,network_version,network_source,network_destination,ether_type,link_namespace,link_value,linux_packet_protocol,wireless_encapsulation,radiotap_status,radiotap_header_length,radiotap_payload_offset,ieee80211_status,frame_type,frame_subtype,receiver,transmitter,bssid,ssid_hex,channel_frequency_mhz,signal_dbm\n";
+    output << "number,timestamp_us,captured_length,wire_length,source,destination,protocol,info,source_port,destination_port,parse_error,network_version,network_source,network_destination,ether_type,link_namespace,link_value,linux_packet_protocol,wireless_encapsulation,radiotap_status,radiotap_header_length,radiotap_payload_offset,ieee80211_status,frame_type,frame_subtype,receiver,transmitter,bssid,ssid_hex,channel_frequency_mhz,signal_dbm";
+    for (const auto* column : wireless_integrity_csv_columns) output << ',' << column;
+    output << '\n';
     for (const auto& packet : context.packets) {
         std::string link_namespace;
         std::uint32_t link_value{};
@@ -436,6 +678,8 @@ void export_csv(const std::string& path, const Context& context) {
         output << ',';
         if (packet.wireless && packet.wireless->signal_dbm)
             output << static_cast<int>(*packet.wireless->signal_dbm);
+        for (const auto& field : wireless_integrity_csv_fields(packet))
+            output << ',' << csv_escape(field);
         output << '\n';
     }
 }
@@ -465,6 +709,8 @@ int main(int argc,char**argv){Options o;std::string err;if(!parse_args(argc,argv
         [] { return stop_requested != 0; }, live_diagnostic, &c.capture_statistics);
    std::signal(SIGINT, previous);
   }
+  c.wireless_reassembler.finish();
+  print_wireless_report(c);
   if (!ok) {
     if (live_mode) {
      if (c.capture_statistics.kernel_socket_statistics_available)

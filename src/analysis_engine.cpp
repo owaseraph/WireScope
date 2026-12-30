@@ -114,6 +114,7 @@ void accumulate_relationship_evidence(
     std::deque<WirelessRelationshipEvidence>& evidence,
     const PacketRecord& packet) {
     if (!packet.decoded.wireless || !packet.decoded.wireless->ieee80211) return;
+    if (!packet.decoded.wireless->evidence_eligible) return;
     const auto& frame = *packet.decoded.wireless->ieee80211;
     if (frame.status != Ieee80211ParseStatus::Ok) return;
     const auto usable = [](const std::optional<MacAddress>& address) {
@@ -125,7 +126,8 @@ void accumulate_relationship_evidence(
         evidence.push_back({packet.number, packet.captured.timestamp_us, kind,
             std::move(station), std::move(bssid), frame.transmitter, frame.receiver,
             frame.ssid, frame.management_status_code, frame.management_reason_code,
-            frame.sequence_number, frame.fragment_number, frame.retry});
+            frame.sequence_number, frame.fragment_number, frame.retry, frame.body_status,
+            frame.protected_frame, packet.decoded.wireless->fcs_validation});
     };
     const auto peer_for_bssid = [&](const std::optional<MacAddress>& bssid)
         -> std::optional<MacAddress> {
@@ -138,6 +140,8 @@ void accumulate_relationship_evidence(
     };
 
     if (frame.type == Ieee80211FrameType::Management) {
+        // Header roles do not establish a plaintext management transaction.
+        if (frame.body_status != InterpretationStatus::FullyInterpreted) return;
         const auto bssid = usable(frame.bssid) ? frame.bssid : std::nullopt;
         switch (frame.subtype) {
         case 8U: add(WirelessEvidenceKind::BeaconAdvertisement, std::nullopt, bssid); break;
@@ -154,7 +158,7 @@ void accumulate_relationship_evidence(
                 usable(frame.transmitter) ? frame.transmitter : std::nullopt, bssid);
             break;
         case 1U: case 3U:
-            if (frame.management_status_code) {
+            if (frame.management_status_code && bssid && frame.transmitter == bssid) {
                 add(*frame.management_status_code == 0U
                         ? WirelessEvidenceKind::AssociationResponseAccepted
                         : WirelessEvidenceKind::AssociationResponseRejected,
@@ -310,6 +314,7 @@ void accumulate_wireless_packet(
     AnalysisCounters& counters) {
     if (!packet.wireless || !packet.wireless->ieee80211) return;
     const auto& wireless = *packet.wireless;
+    if (!wireless.evidence_eligible) return;
     const auto& frame = *wireless.ieee80211;
     if (frame.status != Ieee80211ParseStatus::Ok) return;
 
@@ -343,12 +348,12 @@ void accumulate_wireless_packet(
     }
 
     auto& bssid_statistics = statistics.bssids[bssid_index->second];
-    if (frame.ssid && std::find(bssid_statistics.observed_ssids.begin(),
+    if (frame.body_status == InterpretationStatus::FullyInterpreted && frame.ssid && std::find(bssid_statistics.observed_ssids.begin(),
                                 bssid_statistics.observed_ssids.end(), *frame.ssid) ==
                           bssid_statistics.observed_ssids.end() &&
         bssid_statistics.observed_ssids.size() < retention.max_ssids_per_bssid) {
         bssid_statistics.observed_ssids.push_back(*frame.ssid);
-    } else if (frame.ssid &&
+    } else if (frame.body_status == InterpretationStatus::FullyInterpreted && frame.ssid &&
                std::find(bssid_statistics.observed_ssids.begin(),
                          bssid_statistics.observed_ssids.end(), *frame.ssid) ==
                    bssid_statistics.observed_ssids.end() &&
@@ -395,6 +400,7 @@ void accumulate_wireless_packet(
 AnalysisEngine::AnalysisEngine(std::uint64_t tcp_idle_timeout_us,
                                AnalysisRetentionPolicy retention)
     : tcp_idle_timeout_us_(tcp_idle_timeout_us), retention_(retention),
+       wireless_reassembler_(retention.wireless_reassembly),
       wireless_statistics_cache_valid_(true) {
     tcp_tracker_.set_history_limits(retention_.max_tcp_connections,
                                     retention_.max_active_tcp_connections);
@@ -407,6 +413,7 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
         PacketRecord record;
         record.number = next_packet_number_++;
         record.decoded = decode_packet(packet.link_type, packet.bytes, packet.wire_length);
+        record.wireless_fragment = wireless_reassembler_.observe(record.number, packet, record.decoded);
         record.captured = std::move(packet);
         record.protocol = packet_protocol_name(record.decoded);
         const std::string protocol = record.protocol;
@@ -605,12 +612,28 @@ bool AnalysisEngine::ingest(CapturedPacket packet) {
 }
 
 std::size_t AnalysisEngine::expire_idle_connections(std::uint64_t now_us) {
+    const auto wireless_sessions = wireless_reassembler_.session_count();
+    expire_wireless_fragments(now_us);
+    const auto wireless_expired = wireless_sessions - wireless_reassembler_.session_count();
     const std::size_t connections = tcp_tracker_.expire_idle(now_us, tcp_idle_timeout_us_);
     const std::size_t streams = tcp_reassembler_.expire_idle(now_us, tcp_idle_timeout_us_);
-    return connections + streams;
+    return connections + streams + wireless_expired;
+}
+
+void AnalysisEngine::expire_wireless_fragments(std::uint64_t now_us) {
+    wireless_reassembler_.expire(now_us);
+}
+
+void AnalysisEngine::finish_wireless_reassembly() {
+    wireless_reassembler_.finish();
+}
+
+const WirelessReassembler& AnalysisEngine::wireless_reassembly() const noexcept {
+    return wireless_reassembler_;
 }
 
 void AnalysisEngine::clear() {
+    wireless_reassembler_.clear();
     packets_.clear();
     dns_messages_.clear();
     dns_observation_estimated_bytes_.clear();

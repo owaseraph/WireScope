@@ -29,22 +29,64 @@ constexpr std::size_t minimum_management_or_data_header = 24U;
     return address;
 }
 
-void set_error(Ieee80211Frame& frame, Ieee80211ParseStatus status,
-               std::string_view message) {
-    frame.status = status;
-    frame.error = message;
+void clear_body_fields(Ieee80211Frame& frame) {
+    frame.ssid.reset();
+    frame.management_status_code.reset();
+    frame.management_reason_code.reset();
+    frame.authentication_algorithm.reset();
+    frame.authentication_transaction.reset();
 }
 
-[[nodiscard]] std::optional<std::size_t> management_ie_offset(
+void set_body_status(Ieee80211Frame& frame, InterpretationStatus status,
+                     std::string_view message) {
+    frame.body_status = status;
+    frame.body_reason = message;
+}
+
+void set_error(Ieee80211Frame& frame, Ieee80211ParseStatus status,
+                std::string_view message) {
+    frame.status = status;
+    frame.error = message;
+    clear_body_fields(frame);
+    const auto body_status = status == Ieee80211ParseStatus::Truncated
+        ? InterpretationStatus::Incomplete
+        : (status == Ieee80211ParseStatus::UnsupportedFrame
+            ? InterpretationStatus::Unsupported : InterpretationStatus::Malformed);
+    set_body_status(frame, body_status, message);
+}
+
+[[nodiscard]] bool finish_header(std::span<const std::uint8_t> bytes,
+                                 Ieee80211ParseOptions options,
+                                 Ieee80211Frame& frame) {
+    frame.header_complete = true;
+    frame.status = Ieee80211ParseStatus::Ok;
+    frame.payload_offset = options.data_padding
+        ? ((frame.header_length + 3U) & ~std::size_t{3U}) : frame.header_length;
+    if (!has_bytes(bytes, frame.header_length,
+                   frame.payload_offset - frame.header_length)) {
+        set_error(frame, Ieee80211ParseStatus::Truncated,
+                  "truncated IEEE 802.11 capture padding");
+        return false;
+    }
+    if (!options.body_available) {
+        set_body_status(frame, InterpretationStatus::Incomplete,
+                        "IEEE 802.11 body unavailable or unreliable in capture");
+        return false;
+    }
+    set_body_status(frame, InterpretationStatus::FullyInterpreted, {});
+    return true;
+}
+
+[[nodiscard]] std::optional<std::size_t> management_ie_body_offset(
     std::uint8_t subtype) {
     switch (subtype) {
-    case 0U: return 28U; // Association request
-    case 1U: return 30U; // Association response
-    case 2U: return 34U; // Reassociation request
-    case 3U: return 30U; // Reassociation response
-    case 4U: return 24U; // Probe request
-    case 5U: return 36U; // Probe response
-    case 8U: return 36U; // Beacon
+    case 0U: return 4U; // Association request
+    case 1U: return 6U; // Association response
+    case 2U: return 10U; // Reassociation request
+    case 3U: return 6U; // Reassociation response
+    case 4U: return 0U; // Probe request
+    case 5U: return 12U; // Probe response
+    case 8U: return 12U; // Beacon
     default: return std::nullopt;
     }
 }
@@ -90,7 +132,8 @@ void set_error(Ieee80211Frame& frame, Ieee80211ParseStatus status,
 
 } // namespace
 
-Ieee80211Frame parse_ieee80211_frame(std::span<const std::uint8_t> bytes) {
+Ieee80211Frame parse_ieee80211_frame(std::span<const std::uint8_t> bytes,
+                                    Ieee80211ParseOptions options) {
     Ieee80211Frame frame;
     if (!has_bytes(bytes, 0U, frame_control_length)) {
         set_error(frame, Ieee80211ParseStatus::Truncated,
@@ -159,7 +202,7 @@ Ieee80211Frame parse_ieee80211_frame(std::span<const std::uint8_t> bytes) {
             frame.bssid = frame.address2;
         }
         frame.header_length = header_length;
-        frame.status = Ieee80211ParseStatus::Ok;
+        if (!finish_header(bytes, options, frame)) return frame;
         return frame;
     }
 
@@ -174,46 +217,68 @@ Ieee80211Frame parse_ieee80211_frame(std::span<const std::uint8_t> bytes) {
     frame.address2 = read_address(bytes, 10U);
     frame.address3 = read_address(bytes, 16U);
     frame.receiver = frame.address1;
+    frame.transmitter = frame.address2;
     frame.header_length = minimum_management_or_data_header;
+    const std::uint16_t sequence_control = read_le16(bytes, 22U);
+    frame.sequence_number = static_cast<std::uint16_t>(sequence_control >> 4U);
+    frame.fragment_number = static_cast<std::uint8_t>(sequence_control & 0x0fU);
 
     if (frame.type == Ieee80211FrameType::Management) {
-        frame.transmitter = frame.address2;
-        if (frame.subtype != 4U || (frame.address3 &&
-            (frame.address3->front() & 0x01U) == 0U)) frame.bssid = frame.address3;
-        const std::uint16_t sequence_control = read_le16(bytes, 22U);
-        frame.sequence_number = static_cast<std::uint16_t>(sequence_control >> 4U);
-        frame.fragment_number = static_cast<std::uint8_t>(sequence_control & 0x0fU);
-        std::size_t required_length = 24U;
-        if (const auto ie_offset = management_ie_offset(frame.subtype); ie_offset)
-            required_length = *ie_offset;
-        if (frame.subtype == 10U || frame.subtype == 12U) required_length = 26U;
-        if (frame.subtype == 11U) required_length = 30U;
-        if (!has_bytes(bytes, 0U, required_length)) {
+        if (!frame.to_ds && !frame.from_ds &&
+            (frame.subtype != 4U || (frame.address3->front() & 0x01U) == 0U)) {
+            frame.bssid = frame.address3;
+        }
+        const bool body_ready = finish_header(bytes, options, frame);
+        frame.header_complete = !frame.order;
+        if (!body_ready) return frame;
+        if (frame.protected_frame) {
+            set_body_status(frame, InterpretationStatus::Protected,
+                            "protected management body is opaque; no decryption attempted");
+            return frame;
+        }
+        if (frame.more_fragments || *frame.fragment_number != 0U) {
+            set_body_status(frame, InterpretationStatus::FragmentPending,
+                            "fragmented management body requires reassembly");
+            return frame;
+        }
+        if (frame.order || frame.to_ds || frame.from_ds) {
+            // Retain the base header, but do not invent a body offset for an
+            // unsupported management layout (including optional +HTC).
+            set_body_status(frame, InterpretationStatus::Unsupported,
+                            "management +HTC or DS layout is unsupported");
+            return frame;
+        }
+        const auto ie_offset = management_ie_body_offset(frame.subtype);
+        std::size_t fixed_length = ie_offset.value_or(0U);
+        if (frame.subtype == 10U || frame.subtype == 12U) fixed_length = 2U;
+        else if (frame.subtype == 11U) fixed_length = 6U;
+        else if (!ie_offset) {
+            set_body_status(frame, InterpretationStatus::Unsupported,
+                            "unsupported IEEE 802.11 management body subtype");
+            return frame;
+        }
+        const auto body_offset = frame.payload_offset;
+        if (!has_bytes(bytes, body_offset, fixed_length)) {
             set_error(frame, Ieee80211ParseStatus::Truncated,
                       "truncated fixed fields in management frame");
             return frame;
         }
         switch (frame.subtype) {
         case 1U: case 3U:
-            frame.management_status_code = read_le16(bytes, 26U);
+            frame.management_status_code = read_le16(bytes, body_offset + 2U);
             break;
         case 10U: case 12U:
-            frame.management_reason_code = read_le16(bytes, 24U);
+            frame.management_reason_code = read_le16(bytes, body_offset);
             break;
         case 11U:
-            frame.authentication_algorithm = read_le16(bytes, 24U);
-            frame.authentication_transaction = read_le16(bytes, 26U);
-            frame.management_status_code = read_le16(bytes, 28U);
+            frame.authentication_algorithm = read_le16(bytes, body_offset);
+            frame.authentication_transaction = read_le16(bytes, body_offset + 2U);
+            frame.management_status_code = read_le16(bytes, body_offset + 4U);
             break;
         default: break;
         }
-        if (const auto ie_offset = management_ie_offset(frame.subtype); ie_offset) {
-            if (!has_bytes(bytes, 0U, *ie_offset)) {
-                set_error(frame, Ieee80211ParseStatus::Truncated,
-                          "truncated fixed fields in management frame");
-                return frame;
-            }
-            if (!parse_information_elements(bytes, *ie_offset, frame)) {
+        if (ie_offset) {
+            if (!parse_information_elements(bytes, body_offset + *ie_offset, frame)) {
                 return frame;
             }
         }
@@ -251,6 +316,10 @@ Ieee80211Frame parse_ieee80211_frame(std::span<const std::uint8_t> bytes) {
                       "truncated QoS control field");
             return frame;
         }
+        const std::uint16_t qos_control = read_le16(bytes, frame.header_length);
+        frame.qos_tid = static_cast<std::uint8_t>(qos_control & 0x0fU);
+        frame.amsdu_present = (qos_control & 0x0080U) != 0U;
+        frame.mesh_control_present = (qos_control & 0x0100U) != 0U;
         frame.header_length += 2U;
         if (frame.order) {
             if (!has_bytes(bytes, frame.header_length, 4U)) {
@@ -262,7 +331,20 @@ Ieee80211Frame parse_ieee80211_frame(std::span<const std::uint8_t> bytes) {
         }
     }
 
-    frame.status = Ieee80211ParseStatus::Ok;
+    if (!finish_header(bytes, options, frame)) return frame;
+    if (frame.protected_frame) {
+        set_body_status(frame, InterpretationStatus::Protected,
+                        "protected data body is opaque; no decryption attempted");
+    } else if (frame.more_fragments || *frame.fragment_number != 0U) {
+        set_body_status(frame, InterpretationStatus::FragmentPending,
+                        "fragmented data body requires reassembly");
+    } else if (frame.subtype != 0U && frame.subtype != 8U) {
+        set_body_status(frame, InterpretationStatus::Unsupported,
+                        "null or reserved data subtype has no supported LLC body");
+    } else if (frame.amsdu_present || frame.mesh_control_present || frame.order) {
+        set_body_status(frame, InterpretationStatus::Unsupported,
+                        "A-MSDU, possible mesh or +HTC data body is unsupported");
+    }
     return frame;
 }
 

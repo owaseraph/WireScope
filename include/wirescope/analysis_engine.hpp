@@ -8,6 +8,7 @@
 #include "wirescope/tcp_reassembler.hpp"
 #include "wirescope/tcp_tracker.hpp"
 #include "wirescope/tls_parser.hpp"
+#include "wirescope/wireless_reassembler.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@ struct PacketRecord {
     Endpoint destination;
     std::string protocol{"OTHER"};
     std::string info;
+    std::optional<WirelessFragmentObservation> wireless_fragment;
 };
 
 struct DnsObservation {
@@ -85,6 +87,7 @@ struct AnalysisRetentionPolicy {
     std::size_t max_active_tcp_connections{2'000U};
     std::size_t max_tcp_streams{2'000U};
     std::size_t max_tcp_stream_payload_bytes{64U * 1024U * 1024U};
+    WirelessReassemblyLimits wireless_reassembly;
 };
 
 struct AnalysisCounters {
@@ -133,6 +136,9 @@ struct WirelessRelationshipEvidence {
     std::optional<std::uint16_t> sequence_number;
     std::optional<std::uint8_t> fragment_number;
     bool retry{};
+    InterpretationStatus body_interpretation{InterpretationStatus::MetadataUnavailable};
+    bool protected_frame{};
+    FcsValidation fcs_validation{FcsValidation::Unavailable};
 };
 
 enum class WirelessRelationshipState {
@@ -184,7 +190,12 @@ public:
     // decoder error instead of failing ingestion.
     [[nodiscard]] bool ingest(CapturedPacket packet);
 
+    // Number of expired TCP connections/streams and wireless identities.
+    // A nonzero value also signals that presentation state may have changed.
     [[nodiscard]] std::size_t expire_idle_connections(std::uint64_t now_us);
+    void expire_wireless_fragments(std::uint64_t now_us);
+    void finish_wireless_reassembly();
+    [[nodiscard]] const WirelessReassembler& wireless_reassembly() const noexcept;
     void clear();
     void set_tcp_idle_timeout(std::uint64_t timeout_us) noexcept;
 
@@ -235,6 +246,7 @@ private:
         wireless_relationship_indices_;
     TcpConnectionTracker tcp_tracker_;
     TcpStreamReassembler tcp_reassembler_;
+    WirelessReassembler wireless_reassembler_;
     mutable WirelessStatistics wireless_statistics_cache_;
     mutable bool wireless_statistics_cache_valid_{};
     mutable std::map<std::pair<std::uint8_t, std::uint8_t>, std::size_t>

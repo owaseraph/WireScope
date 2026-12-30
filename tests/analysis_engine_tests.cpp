@@ -11,12 +11,18 @@
 
 namespace {
 
-void load_capture(const std::string& path, wirescope::AnalysisEngine& engine) {
+void load_capture(const std::string& path, wirescope::AnalysisEngine& engine,
+                  std::optional<std::uint32_t> synthetic_link_override = std::nullopt) {
     std::string error;
     const bool ok = wirescope::read_pcap_file(
         path,
-        [&engine](const wirescope::CapturedPacket& packet) {
-            assert(engine.ingest(packet));
+        [&engine, synthetic_link_override](const wirescope::CapturedPacket& packet) {
+            auto input = packet;
+            // Explicit test-only replay, not a correction to capture metadata.
+            // Original unknown-boundary fixtures are tested separately below.
+            if (synthetic_link_override)
+                input.link_type = wirescope::pcap_link_type(*synthetic_link_override);
+            assert(engine.ingest(std::move(input)));
             return true;
         },
         error
@@ -154,7 +160,9 @@ void ingest_wireless(
     std::vector<std::uint8_t> bytes,
     std::uint32_t link_type = 105U) {
     wirescope::CapturedPacket packet;
-    packet.link_type = wirescope::pcap_link_type(link_type);
+    // These handcrafted inputs contain no trailer; declare that fact rather
+    // than relying on unknown FCS metadata to expose body-derived evidence.
+    packet.link_type = wirescope::pcap_link_type(link_type | 0x04000000U);
     packet.wire_length = static_cast<std::uint32_t>(bytes.size());
     packet.bytes = std::move(bytes);
     assert(engine.ingest(std::move(packet)));
@@ -381,12 +389,16 @@ void test_wireless_radiotap_fixture_ingestion() {
     assert(beacon.decoded.wireless->ieee80211.has_value());
     assert(beacon.decoded.wireless->ieee80211->status ==
            wirescope::Ieee80211ParseStatus::Ok);
-    assert(beacon.decoded.wireless->ieee80211->ssid ==
-           std::vector<std::uint8_t>({'W', 'i', 'r', 'e', 'S', 'c', 'o', 'p', 'e'}));
+    assert(beacon.decoded.wireless->fcs_presence == wirescope::FcsPresence::Unknown);
+    assert(!beacon.decoded.wireless->ieee80211->ssid);
+    assert(beacon.decoded.wireless->ieee80211->body_status ==
+           wirescope::InterpretationStatus::MetadataUnavailable);
+    // The common MAC header is still usable; body fields are not.
+    assert(beacon.decoded.wireless->evidence_eligible);
     assert(beacon.decoded.wireless->channel_frequency_mhz == 2412U);
     assert(beacon.decoded.wireless->signal_dbm == -42);
     assert(beacon.protocol == "802.11 Management");
-    assert(beacon.info.find("WireScope") != std::string::npos);
+    assert(beacon.info.find("WireScope") == std::string::npos);
     assert(beacon.decoded.source_mac.empty());
     assert(beacon.decoded.destination_mac.empty());
 
@@ -402,15 +414,31 @@ void test_wireless_radiotap_fixture_ingestion() {
 }
 
 void test_raw_wireless_data_reaches_network_analysis() {
+    const auto path = std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-raw-80211-demo.pcap";
+    wirescope::AnalysisEngine unknown;
+    load_capture(path, unknown);
+    assert(unknown.counters().packets_analyzed == 6U);
+    assert(unknown.dns_messages().empty());
+    assert(unknown.tcp_connections().connections().empty());
+    assert(unknown.tcp_streams().streams().empty());
+    for (const auto& original : unknown.packets()) {
+        assert(std::get<wirescope::PcapLinkType>(original.captured.link_type.framing).value == 105U);
+        assert(original.decoded.wireless->fcs_presence == wirescope::FcsPresence::Unknown);
+        assert(!original.decoded.ipv4 && !original.decoded.ipv6);
+        assert(!original.decoded.wireless->network_payload_offset);
+    }
+
+    // Replay the same synthetic payloads with explicitly absent FCS metadata
+    // to retain positive IP/DNS/HTTP coverage without guessing a boundary.
     wirescope::AnalysisEngine engine;
-    load_capture(std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-raw-80211-demo.pcap", engine);
+    load_capture(path, engine, 0x04000069U);
     assert(engine.packets().size() == 6U);
     assert(engine.dns_messages().size() == 2U);
 
     const auto& beacon = engine.packets()[0U];
     const auto* raw_link = std::get_if<wirescope::PcapLinkType>(
         &beacon.captured.link_type.framing);
-    assert(raw_link != nullptr && raw_link->value == 105U);
+    assert(raw_link != nullptr && raw_link->value == 0x04000069U);
     assert(beacon.decoded.wireless.has_value());
     assert(beacon.decoded.wireless->encapsulation == wirescope::WirelessEncapsulation::RawIeee80211);
     assert(beacon.decoded.wireless->ieee80211->ssid ==
@@ -483,7 +511,7 @@ void test_raw_wireless_data_reaches_network_analysis() {
 
     wirescope::AnalysisEngine radiotap_statistics_engine;
     load_capture(std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-radiotap-demo.pcap",
-                 radiotap_statistics_engine);
+                 radiotap_statistics_engine, 0x0400007fU);
     const auto radiotap_statistics = radiotap_statistics_engine.wireless_statistics();
     assert(radiotap_statistics.bssids.size() == 1U);
     const auto& access_point = radiotap_statistics.bssids.front();
@@ -665,8 +693,15 @@ void test_wireless_relationship_evidence_and_lifecycle() {
 }
 
 void test_wireless_relationship_fixture_ingestion() {
+    const auto path = std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-relationships-demo.pcap";
+    wirescope::AnalysisEngine unknown;
+    load_capture(path, unknown);
+    assert(unknown.packets().size() == 7U);
+    assert(unknown.wireless_relationship_evidence().empty());
+    assert(unknown.wireless_relationships().empty());
+
     wirescope::AnalysisEngine engine;
-    load_capture(std::string(WIRESCOPE_FIXTURE_DIR) + "/wireless-relationships-demo.pcap", engine);
+    load_capture(path, engine, 0x04000069U);
     assert(engine.packets().size() == 7U);
     assert(engine.wireless_relationship_evidence().size() == 7U);
     assert(engine.wireless_relationships().size() == 2U);
@@ -764,7 +799,7 @@ void test_protocol_and_wireless_history_limits() {
     wireless_policy.max_packet_records = 2U;
     wirescope::AnalysisEngine wireless(300'000'000U, wireless_policy);
     load_capture(std::string(WIRESCOPE_FIXTURE_DIR) +
-                 "/wireless-relationships-demo.pcap", wireless);
+                 "/wireless-relationships-demo.pcap", wireless, 0x04000069U);
     assert(wireless.wireless_relationship_evidence().size() == 2U);
     assert(wireless.wireless_devices().size() <= 2U);
     assert(wireless.wireless_relationships().size() <= 1U);

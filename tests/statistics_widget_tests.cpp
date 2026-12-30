@@ -51,7 +51,8 @@ std::vector<std::uint8_t> radiotap_channel(
 void ingest(wirescope::AnalysisEngine& engine, std::vector<std::uint8_t> bytes,
             std::uint32_t link_type = 105U) {
     wirescope::CapturedPacket packet;
-    packet.link_type = wirescope::pcap_link_type(link_type);
+    // Handcrafted frames have no FCS: state that explicitly for body evidence.
+    packet.link_type = wirescope::pcap_link_type(link_type | 0x04000000U);
     packet.wire_length = static_cast<std::uint32_t>(bytes.size());
     packet.bytes = std::move(bytes);
     assert(engine.ingest(std::move(packet)));
@@ -109,7 +110,7 @@ int main(int argc, char* argv[]) {
     assert(bssid_table->item(0, 2)->text().contains(QStringLiteral("hex 4100ff")));
     assert(bssid_table->item(0, 2)->text().contains(QStringLiteral("… 2 more")));
     assert(bssid_table->item(0, 3)->text().contains(QStringLiteral("… 1 more")));
-    assert(bssid_table->item(1, 2)->text() == QStringLiteral("<hidden>"));
+    assert(bssid_table->item(1, 2)->text() == QStringLiteral("<zero-length; wildcard in probe requests>"));
     assert(bssid_table->item(2, 2)->text() == QStringLiteral("—"));
     assert(bssid_table->item(0, 4)->text() == QStringLiteral("—"));
     assert(bssid_table->item(2, 3)->text() == QStringLiteral("—"));

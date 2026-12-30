@@ -11,11 +11,14 @@
 #include <QTableWidget>
 #include <QTest>
 #include <QTimer>
+#include <QTreeWidget>
+#include <QPlainTextEdit>
 
 #include <algorithm>
 #include <condition_variable>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -118,9 +121,84 @@ private:
     std::shared_ptr<FakeCaptureState> state_;
 };
 
+// A held, entirely synthetic session allows assertions between worker batches.
+// Stop is checked while waiting so an assertion failure cannot strand a worker.
+class ScriptedCaptureService final : public CaptureService {
+public:
+    void enqueue(std::vector<wirescope::CapturedPacket> packets) {
+        {
+            std::lock_guard lock(mutex_);
+            batches_.push_back(std::move(packets));
+        }
+        changed_.notify_all();
+    }
+
+    void finish() {
+        {
+            std::lock_guard lock(mutex_);
+            finished_ = true;
+        }
+        changed_.notify_all();
+    }
+
+    [[nodiscard]] bool run(Mode, const std::string&, bool, const PacketHandler& handler,
+                           const StopPredicate& should_stop,
+                           wirescope::CaptureDiagnostic& diagnostic,
+                           wirescope::CaptureStatistics&, std::string&) override {
+        diagnostic.category = wirescope::CaptureErrorCategory::None;
+        diagnostic.fatal = false;
+        std::unique_lock lock(mutex_);
+        while (!should_stop()) {
+            if (batches_.empty()) {
+                if (finished_) return true;
+                changed_.wait_for(lock, std::chrono::milliseconds(5));
+                continue;
+            }
+            auto batch = std::move(batches_.front());
+            batches_.pop_front();
+            lock.unlock();
+            for (const auto& packet : batch) {
+                if (!handler(packet)) return true;
+            }
+            lock.lock();
+        }
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<std::vector<wirescope::CapturedPacket>> batches_;
+    bool finished_{};
+};
+
 QString fixture(const char* name) {
     return QStringLiteral(WIRESCOPE_GUI_FIXTURE_DIR) + QLatin1Char('/') +
            QString::fromLatin1(name);
+}
+
+std::vector<wirescope::CapturedPacket> integrityPackets() {
+    std::vector<wirescope::CapturedPacket> packets;
+    std::string error;
+    const bool read = wirescope::read_pcap_file(
+        fixture("wireless-integrity-demo.pcap").toStdString(),
+        [&](const auto& packet) { packets.push_back(packet); return true; }, error);
+    if (!read) packets.clear();
+    return packets;
+}
+
+QTreeWidgetItem* detailField(QTreeWidget* tree, const QString& label) {
+    QTreeWidgetItemIterator item(tree);
+    while (*item) {
+        if ((*item)->text(0) == label) return *item;
+        ++item;
+    }
+    return nullptr;
+}
+
+QString detailValue(QTreeWidget* tree, const QString& label) {
+    const auto* item = detailField(tree, label);
+    return item == nullptr ? QString{} : item->text(1);
 }
 
 int fixturePacketCount(const std::vector<std::string>& paths) {
@@ -183,6 +261,246 @@ class GuiCaptureLifecycleTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void wirelessLateConflictRefreshesSelectedDetailsWithoutReselection() {
+        const auto packets = integrityPackets();
+        QCOMPARE(packets.size(), std::size_t{9U});
+        auto service = std::make_shared<ScriptedCaptureService>();
+        service->enqueue({packets[5U], packets[6U], packets[7U]});
+        MainWindow window(nullptr, service, fakeInterfaces());
+        window.show();
+        auto* table = window.findChild<QTableView*>(QStringLiteral("packetTable"));
+        auto* details = window.findChild<QTreeWidget*>(QStringLiteral("packetDetails"));
+        auto* hex = window.findChild<QPlainTextEdit*>(QStringLiteral("packetHexView"));
+        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("captureTabs"));
+        QVERIFY(table && details && hex && tabs);
+        window.startCapture(CaptureWorker::Mode::OfflineFile, "scripted-wireless-conflict");
+        QTRY_COMPARE_WITH_TIMEOUT(window.packetModel()->rowCount(), 3, 5000);
+        table->selectRow(0);
+        QCOMPARE(detailValue(details, QStringLiteral("Current result")), QStringLiteral("fragment_reassembled"));
+        QVERIFY(detailField(details, QStringLiteral("Derived LLC/MSDU bytes")));
+        QVERIFY(detailField(details, QStringLiteral("Derived network interpretation")));
+        const QString original_hex = hex->toPlainText();
+        QVERIFY(!original_hex.isEmpty());
+        auto* original_frame = details->topLevelItem(0);
+        original_frame->setExpanded(false);
+        auto* status = detailField(details, QStringLiteral("Current result"));
+        QVERIFY(status);
+        status->setData(0, Qt::UserRole, QStringLiteral("unchanged-selected-result"));
+
+        wirescope::CapturedPacket unrelated;
+        unrelated.bytes.resize(14U);
+        unrelated.wire_length = 14U;
+        unrelated.timestamp_us = packets[7U].timestamp_us + 1U;
+        service->enqueue({unrelated});
+        QTRY_COMPARE_WITH_TIMEOUT(window.packetModel()->rowCount(), 4, 5000);
+        auto* unchanged_status = detailField(details, QStringLiteral("Current result"));
+        QVERIFY(unchanged_status);
+        QCOMPARE(unchanged_status->data(0, Qt::UserRole).toString(),
+                 QStringLiteral("unchanged-selected-result"));
+
+        auto conflict = packets[5U];
+        conflict.timestamp_us = unrelated.timestamp_us + 1U;
+        conflict.bytes[10U] |= 0x08U; // Retry, after the fixture's nine-byte Radiotap header.
+        conflict.bytes.back() ^= 1U;
+        service->enqueue({conflict});
+        QTRY_COMPARE_WITH_TIMEOUT(window.packetModel()->rowCount(), 5, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(detailValue(details, QStringLiteral("Current result")),
+                                 QStringLiteral("malformed"), 1000);
+        QCOMPARE(table->currentIndex().row(), 0);
+        QCOMPARE(details->topLevelItem(0), original_frame);
+        QVERIFY(!original_frame->isExpanded());
+        QCOMPARE(hex->toPlainText(), original_hex);
+        QCOMPARE(detailValue(details, QStringLiteral("Observation at ingestion")), QStringLiteral("fragment_pending"));
+        QCOMPARE(detailValue(details, QStringLiteral("Original contributor packet IDs")), QStringLiteral("1, 3, 2"));
+        QCOMPARE(detailValue(details, QStringLiteral("Contributor fragment numbers")), QStringLiteral("0, 1, 2"));
+        QCOMPARE(detailValue(details, QStringLiteral("Trigger packet ID (not a contributor)")), QStringLiteral("5"));
+        QCOMPARE(detailValue(details, QStringLiteral("Trigger fragment number")), QStringLiteral("0"));
+        QVERIFY(!detailField(details, QStringLiteral("Derived LLC/MSDU bytes")));
+        QVERIFY(!detailField(details, QStringLiteral("Derived network interpretation")));
+
+        tabs->setCurrentIndex(4);
+        auto* results = window.findChild<QTableWidget*>(QStringLiteral("wirelessReassemblyTable"));
+        QVERIFY(results);
+        QCOMPARE(results->rowCount(), 1);
+        QCOMPARE(results->item(0, 1)->text(), QStringLiteral("malformed"));
+        QCOMPARE(results->item(0, 3)->text(), QStringLiteral("1, 3, 2"));
+        QCOMPARE(results->item(0, 5)->text(), QStringLiteral("5"));
+        QCOMPARE(results->item(0, 6)->text(), QStringLiteral("0"));
+        service->finish();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.captureRunning(), 5000);
+    }
+
+    void wirelessSelectedResultEvictionClearsDerivedDetails() {
+        const auto packets = integrityPackets();
+        QCOMPARE(packets.size(), std::size_t{9U});
+        auto service = std::make_shared<ScriptedCaptureService>();
+        service->enqueue({packets[5U], packets[6U], packets[7U]});
+        MainWindow window(nullptr, service, fakeInterfaces());
+        window.show();
+        auto* table = window.findChild<QTableView*>(QStringLiteral("packetTable"));
+        auto* details = window.findChild<QTreeWidget*>(QStringLiteral("packetDetails"));
+        auto* hex = window.findChild<QPlainTextEdit*>(QStringLiteral("packetHexView"));
+        QVERIFY(table && details && hex);
+        window.startCapture(CaptureWorker::Mode::OfflineFile, "scripted-wireless-history");
+        QTRY_COMPARE_WITH_TIMEOUT(window.packetModel()->rowCount(), 3, 5000);
+        table->selectRow(0);
+        QCOMPARE(detailValue(details, QStringLiteral("Current result")), QStringLiteral("fragment_reassembled"));
+        QVERIFY(detailField(details, QStringLiteral("Derived LLC/MSDU bytes")));
+        const QString original_hex = hex->toPlainText();
+        std::vector<wirescope::CapturedPacket> subsequent;
+        // Exceed result history (256), but not original-packet history. Time
+        // progress expires identities between chains without erasing results.
+        for (std::size_t index = 0U; index < 256U; ++index) {
+            const auto sequence = static_cast<std::uint16_t>(100U + index);
+            for (std::size_t part = 0U; part < 3U; ++part) {
+                auto packet = packets[5U + part];
+                const auto control = static_cast<std::uint16_t>(
+                    (static_cast<unsigned int>(sequence) << 4U) | (packet.bytes[31U] & 0x0fU));
+                packet.bytes[31U] = static_cast<std::uint8_t>(control & 0xffU);
+                packet.bytes[32U] = static_cast<std::uint8_t>(control >> 8U);
+                packet.timestamp_us = 10'000'000U + static_cast<std::uint64_t>(index) * 2'000'000U +
+                    static_cast<std::uint64_t>(part);
+                subsequent.push_back(std::move(packet));
+            }
+        }
+        service->enqueue(std::move(subsequent));
+        QTRY_COMPARE_WITH_TIMEOUT(window.packetModel()->rowCount(), 771, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(detailValue(details, QStringLiteral("Current result"))
+                                    .contains(QStringLiteral("evicted")), 1000);
+        QCOMPARE(table->currentIndex().row(), 0);
+        QVERIFY(window.analysisEngine().packet_by_number(1U));
+        QVERIFY(window.analysisEngine().wireless_reassembly().counters().results_evicted > 0U);
+        QVERIFY(!detailField(details, QStringLiteral("Derived LLC/MSDU bytes")));
+        QVERIFY(!detailField(details, QStringLiteral("Derived network interpretation")));
+        QVERIFY(!detailField(details, QStringLiteral("Trigger packet ID (not a contributor)")));
+        QCOMPARE(hex->toPlainText(), original_hex);
+        service->finish();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.captureRunning(), 5000);
+    }
+
+    void wirelessFinishRefreshesStatisticsAndSelectedDetailsWithoutNewPackets() {
+        const auto packets = integrityPackets();
+        QCOMPARE(packets.size(), std::size_t{9U});
+        auto service = std::make_shared<ScriptedCaptureService>();
+        service->enqueue({packets[5U]});
+        MainWindow window(nullptr, service, fakeInterfaces());
+        window.show();
+        auto* table = window.findChild<QTableView*>(QStringLiteral("packetTable"));
+        auto* details = window.findChild<QTreeWidget*>(QStringLiteral("packetDetails"));
+        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("captureTabs"));
+        auto* results = window.findChild<QTableWidget*>(QStringLiteral("wirelessReassemblyTable"));
+        QVERIFY(table && details && tabs && results);
+        window.startCapture(CaptureWorker::Mode::OfflineFile, "scripted-wireless-finish");
+        QTRY_COMPARE_WITH_TIMEOUT(window.packetModel()->rowCount(), 1, 5000);
+        table->selectRow(0);
+        tabs->setCurrentIndex(4); // Consume the packet-driven dirty flag first.
+        QCOMPARE(results->rowCount(), 0);
+        QVERIFY(detailValue(details, QStringLiteral("Current result")).contains(QStringLiteral("Pending")));
+        service->finish();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.captureRunning(), 5000);
+        QCOMPARE(results->rowCount(), 1);
+        QCOMPARE(results->item(0, 1)->text(), QStringLiteral("incomplete"));
+        QCOMPARE(detailValue(details, QStringLiteral("Current result")), QStringLiteral("incomplete"));
+        QVERIFY(detailValue(details, QStringLiteral("Result reason")).contains(QStringLiteral("capture ended")));
+        QCOMPARE(detailValue(details, QStringLiteral("Original contributor packet IDs")), QStringLiteral("1"));
+        QCOMPARE(detailValue(details, QStringLiteral("Trigger packet ID (not a contributor)")), QStringLiteral("Not applicable"));
+        QVERIFY(!detailField(details, QStringLiteral("Derived LLC/MSDU bytes")));
+        QCOMPARE(table->currentIndex().row(), 0);
+        QCOMPARE(window.analysisEngine().counters().packets_analyzed, std::uint64_t{1U});
+    }
+
+    void wirelessIdleExpiryRefreshesStatisticsAndSelectedDetailsWithoutTcpChanges() {
+        auto packets = integrityPackets();
+        QCOMPARE(packets.size(), std::size_t{9U});
+        packets[5U].timestamp_us = 1U; // Expire on the next manually enabled GUI timer tick.
+        auto service = std::make_shared<ScriptedCaptureService>();
+        service->enqueue({packets[5U]});
+        MainWindow window(nullptr, service, fakeInterfaces());
+        window.show();
+        auto* table = window.findChild<QTableView*>(QStringLiteral("packetTable"));
+        auto* details = window.findChild<QTreeWidget*>(QStringLiteral("packetDetails"));
+        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("captureTabs"));
+        auto* results = window.findChild<QTableWidget*>(QStringLiteral("wirelessReassemblyTable"));
+        auto* refresh = window.findChild<QTimer*>(QStringLiteral("analysisRefreshTimer"));
+        QVERIFY(table && details && tabs && results && refresh);
+        refresh->stop();
+        window.startCapture(CaptureWorker::Mode::LiveInterface, "scripted-no-socket");
+        QTRY_COMPARE_WITH_TIMEOUT(window.packetModel()->rowCount(), 1, 5000);
+        table->selectRow(0);
+        tabs->setCurrentIndex(4);
+        QCOMPARE(results->rowCount(), 0);
+        QVERIFY(window.analysisEngine().tcp_connections().connections().empty());
+        refresh->start(1);
+        QTRY_COMPARE_WITH_TIMEOUT(results->rowCount(), 1, 1000);
+        refresh->stop();
+        QCOMPARE(results->item(0, 1)->text(), QStringLiteral("incomplete"));
+        QCOMPARE(detailValue(details, QStringLiteral("Current result")), QStringLiteral("incomplete"));
+        QVERIFY(detailValue(details, QStringLiteral("Result reason")).contains(QStringLiteral("expired")));
+        QCOMPARE(window.analysisEngine().wireless_reassembly().session_count(), std::size_t{0U});
+        QCOMPARE(window.analysisEngine().counters().packets_analyzed, std::uint64_t{1U});
+        QCOMPARE(table->currentIndex().row(), 0);
+        service->finish();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.captureRunning(), 5000);
+    }
+
+    void wirelessIntegrityDetailsKeepOriginalAndDerivedSeparate() {
+        auto state = std::make_shared<FakeCaptureState>();
+        auto service = std::make_shared<FakeCaptureService>(state);
+        MainWindow window(nullptr, service, fakeInterfaces());
+        window.show();
+        window.startCapture(CaptureWorker::Mode::OfflineFile,
+                            fixture("wireless-integrity-demo.pcap").toStdString());
+        QTRY_VERIFY_WITH_TIMEOUT(!window.captureRunning(), 5000);
+        auto* table = window.findChild<QTableView*>(QStringLiteral("packetTable"));
+        auto* details = window.findChild<QTreeWidget*>(QStringLiteral("packetDetails"));
+        auto* hex = window.findChild<QPlainTextEdit*>(QStringLiteral("packetHexView"));
+        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("captureTabs"));
+        QVERIFY(table && details && hex && tabs);
+        const auto fieldValue = [&](const QString& label) {
+            QTreeWidgetItemIterator it(details);
+            while (*it) {
+                if ((*it)->text(0) == label) return (*it)->text(1);
+                ++it;
+            }
+            return QString{};
+        };
+        bool protected_checked = false;
+        bool derived_checked = false;
+        for (int row = 0; row < window.packetModel()->rowCount(); ++row) {
+            const auto* packet = window.packetModel()->packetAt(row);
+            QVERIFY(packet && packet->decoded.wireless);
+            if (packet->decoded.wireless->ieee80211 &&
+                packet->decoded.wireless->ieee80211->protected_frame) {
+                table->selectRow(row);
+                QTest::qWait(5);
+                QCOMPARE(fieldValue(QStringLiteral("Body interpretation")), QStringLiteral("protected"));
+                QVERIFY(!fieldValue(QStringLiteral("SSID")).contains(QStringLiteral("fabricated")));
+                QCOMPARE(fieldValue(QStringLiteral("Management status")), QStringLiteral("Unavailable"));
+                QVERIFY(!hex->toPlainText().isEmpty());
+                protected_checked = true;
+            }
+            if (packet->wireless_fragment && packet->wireless_fragment->reassembly_id != 0U) {
+                table->selectRow(row);
+                QTest::qWait(5);
+                const auto derived = details->findItems(QStringLiteral("Derived MSDU reassembly (not a captured frame)"),
+                    Qt::MatchExactly | Qt::MatchRecursive, 0);
+                QVERIFY(!derived.isEmpty());
+                QVERIFY(!fieldValue(QStringLiteral("Current result")).isEmpty());
+                derived_checked = true;
+            }
+        }
+        QVERIFY(protected_checked);
+        QVERIFY(derived_checked);
+        tabs->setCurrentIndex(4);
+        auto* results = window.findChild<QTableWidget*>(QStringLiteral("wirelessReassemblyTable"));
+        QVERIFY(results);
+        QTRY_COMPARE_WITH_TIMEOUT(results->rowCount(),
+            static_cast<int>(window.analysisEngine().wireless_reassembly().results().size()), 1000);
+        QVERIFY(results->rowCount() > 0);
+        QCOMPARE(window.analysisEngine().counters().packets_analyzed,
+            static_cast<std::uint64_t>(window.packetModel()->rowCount()));
+    }
+
     void offlineFixturesAreAnalyzedInOrderAndCanRestart() {
         auto state = std::make_shared<FakeCaptureState>();
         state->fixture_paths = {
